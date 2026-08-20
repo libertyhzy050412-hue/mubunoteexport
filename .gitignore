@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+tests/__pycache__/
+*.py[cod]
+logs/*.log
+exports/
