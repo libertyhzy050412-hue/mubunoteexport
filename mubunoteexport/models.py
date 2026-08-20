@@ -1,0 +1,41 @@
+"""Manifest、路径和导出报告模型的稳定导入路径。"""
+
+from mubu_exporter import (
+    EntryLocator,
+    ExportFailure,
+    ExportManifest,
+    ExportReport,
+    FolderPath,
+    FolderSnapshot,
+    ManifestValidationError,
+    ManifestDocument,
+    ScannedEntry,
+    entry_locator_to_dict,
+    folder_path_to_dict,
+    manifest_from_dict,
+    manifest_to_dict,
+    read_manifest,
+    validate_manifest,
+    write_export_report,
+    write_manifest,
+)
+
+__all__ = [
+    "EntryLocator",
+    "ExportFailure",
+    "ExportManifest",
+    "ExportReport",
+    "FolderPath",
+    "FolderSnapshot",
+    "ManifestValidationError",
+    "ManifestDocument",
+    "ScannedEntry",
+    "entry_locator_to_dict",
+    "folder_path_to_dict",
+    "manifest_from_dict",
+    "manifest_to_dict",
+    "read_manifest",
+    "validate_manifest",
+    "write_export_report",
+    "write_manifest",
+]

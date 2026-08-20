@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import queue
 import re
@@ -51,6 +52,18 @@ BLOCKED_MARKERS = (
     "异常访问",
     "请完成验证",
 )
+BLOCKED_UI_SELECTORS = (
+    'iframe[src*="captcha" i]',
+    'iframe[src*="verify" i]',
+    '[id*="captcha" i]',
+    '[class*="captcha" i]',
+    '[data-testid*="captcha" i]',
+    '[id*="challenge" i]',
+    '[class*="challenge" i]',
+    '[data-testid*="challenge" i]',
+    '[class*="security-check" i]',
+    '[data-testid*="security-check" i]',
+)
 NAV_NAMES = {
     "我的文档",
     "最近编辑",
@@ -73,6 +86,7 @@ RESERVED_WINDOWS_NAMES = {
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
+MAX_FOLDER_DEPTH = 64
 
 
 def configure_logging() -> logging.Logger:
@@ -109,6 +123,22 @@ class PageBlockedError(MubuExporterError):
 
 
 class NoteExtractionError(MubuExporterError):
+    pass
+
+
+class ListContainerNotFoundError(MubuExporterError):
+    pass
+
+
+class NavigationStateUnchangedError(MubuExporterError):
+    pass
+
+
+class EntryNotFoundError(MubuExporterError):
+    pass
+
+
+class ManifestValidationError(MubuExporterError):
     pass
 
 
@@ -211,6 +241,136 @@ class ListEntry:
     class_name: str = ""
 
 
+@dataclass(frozen=True)
+class EntryLocator:
+    """用于在重新扫描后的 DOM 中定位同一个目录或笔记入口。"""
+
+    name: str
+    kind: str
+    href: Optional[str] = None
+    data_id: Optional[str] = None
+    data_attr: Optional[str] = None
+    occurrence: int = 0
+    row_index: Optional[int] = None
+    class_name: str = ""
+
+
+@dataclass(frozen=True)
+class FolderPath:
+    """从“我的文档”根目录到当前目录的名称和入口点击链。"""
+
+    parts: Tuple[str, ...] = tuple()
+    locators: Tuple[EntryLocator, ...] = tuple()
+
+    def child(self, entry: "ScannedEntry") -> "FolderPath":
+        return FolderPath(
+            parts=self.parts + (entry.name,),
+            locators=self.locators + (entry.locator,),
+        )
+
+
+@dataclass(frozen=True)
+class ScannedEntry:
+    name: str
+    kind: str
+    locator: EntryLocator
+    identity: str
+
+
+@dataclass
+class FolderSnapshot:
+    path: FolderPath
+    entries: List[ScannedEntry]
+    fingerprint: str
+
+    @classmethod
+    def from_entries(
+        cls,
+        path: FolderPath,
+        entries: Sequence[ScannedEntry],
+    ) -> "FolderSnapshot":
+        copied = list(entries)
+        return cls(path=path, entries=copied, fingerprint=snapshot_fingerprint(copied))
+
+
+@dataclass
+class ManifestDocument:
+    id: str
+    title: str
+    folder_parts: Tuple[str, ...]
+    folder_path: FolderPath
+    locator: EntryLocator
+    href: Optional[str]
+    status: str = "pending"
+
+
+@dataclass
+class ExportManifest:
+    documents: List[ManifestDocument]
+    folder_count: int
+    document_count: int
+    unknown_count: int
+
+
+@dataclass
+class ExportFailure:
+    document_id: str
+    title: str
+    folder_parts: Tuple[str, ...]
+    error_type: str
+    attempts: int
+
+
+@dataclass
+class ExportReport:
+    started_at: str
+    finished_at: str
+    scan_folders: int
+    scan_documents: int
+    scan_unknown: int
+    processed: int
+    success: int
+    failure: int
+    retried: int
+    failures: List[ExportFailure] = field(default_factory=list)
+    stopped: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "scan": {
+                "folders": self.scan_folders,
+                "documents": self.scan_documents,
+                "unknown": self.scan_unknown,
+            },
+            "export": {
+                "processed": self.processed,
+                "success": self.success,
+                "failure": self.failure,
+                "retried": self.retried,
+            },
+            "failures": [
+                {
+                    "id": item.document_id,
+                    "title": item.title,
+                    "folder_parts": list(item.folder_parts),
+                    "error_type": item.error_type,
+                    "attempts": item.attempts,
+                }
+                for item in self.failures
+            ],
+        }
+        if self.stopped:
+            payload["stopped"] = True
+        return payload
+
+    def __iter__(self):
+        """兼容旧调用方的 processed, success, failure 解包方式。"""
+
+        return iter((self.processed, self.success, self.failure))
+
+
 @dataclass
 class FolderWorkItem:
     """一个待处理的目录状态；folder_chain 是从根目录重放它所需的点击链。"""
@@ -230,6 +390,262 @@ class DocumentRef:
     data_attr: Optional[str] = None
     parent_url: Optional[str] = None
     folder_chain: Tuple[ListEntry, ...] = tuple()
+
+
+def locator_identity(locator: EntryLocator) -> str:
+    """按稳定性优先级生成入口 identity，不依赖当前 DOM 行号。"""
+
+    if locator.href:
+        return f"href:{locator.href}"
+    if locator.data_attr and locator.data_id:
+        return f"{locator.data_attr}:{locator.data_id}"
+    if locator.data_id:
+        return f"data-id:{locator.data_id}"
+    return f"{locator.kind}:{locator.name}:{max(locator.occurrence, 0)}"
+
+
+def snapshot_fingerprint(entries: Iterable[ScannedEntry]) -> str:
+    """只根据当前目录入口 identity 计算状态指纹，不使用 URL。"""
+
+    payload = "\n".join(sorted(entry.identity for entry in entries))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def make_manifest_document_id(
+    folder_path: FolderPath,
+    locator: EntryLocator,
+) -> str:
+    """生成不包含正文和浏览器存储的稳定 Manifest 文档 ID。"""
+
+    path_identity = "\x1f".join(locator_identity(item) for item in folder_path.locators)
+    payload = f"{path_identity}\n{locator_identity(locator)}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _locator_is_usable(locator: EntryLocator) -> bool:
+    return bool(
+        locator.href
+        or (locator.data_attr and locator.data_id)
+        or locator.name.strip()
+    )
+
+
+def validate_manifest(manifest: ExportManifest) -> None:
+    """在正文导出前验证 Manifest 的基本完整性。"""
+
+    if (
+        not isinstance(manifest.folder_count, int)
+        or not isinstance(manifest.document_count, int)
+        or not isinstance(manifest.unknown_count, int)
+    ):
+        raise ManifestValidationError("Manifest 统计数量必须是整数")
+    if (
+        manifest.folder_count < 0
+        or manifest.document_count < 0
+        or manifest.unknown_count < 0
+    ):
+        raise ManifestValidationError("Manifest 统计数量不能为负数")
+    if manifest.document_count != len(manifest.documents):
+        raise ManifestValidationError("document_count 与 documents 长度不一致")
+
+    seen_ids: set[str] = set()
+    for document in manifest.documents:
+        if not document.id or document.id in seen_ids:
+            raise ManifestValidationError("Manifest 中存在重复或空 document id")
+        seen_ids.add(document.id)
+        if not document.title.strip():
+            raise ManifestValidationError("Manifest 中存在空标题文档")
+        if len(document.folder_parts) != len(document.folder_path.parts):
+            raise ManifestValidationError("folder_parts 与 folder_path.parts 不一致")
+        if len(document.folder_path.locators) != len(document.folder_parts):
+            raise ManifestValidationError("folder_path locators 与目录层级不一致")
+        if len(document.folder_parts) > MAX_FOLDER_DEPTH:
+            raise ManifestValidationError("Manifest 中存在超过最大层级的目录")
+        if any(not part.strip() or "\x00" in part for part in document.folder_parts):
+            raise ManifestValidationError("Manifest 中存在非法目录名称")
+        if not _locator_is_usable(document.locator):
+            raise ManifestValidationError("Manifest 文档缺少可定位入口")
+        if not (document.href or _locator_is_usable(document.locator)):
+            raise ManifestValidationError("Manifest 文档既没有 href 也没有 locator")
+
+
+MANIFEST_SCHEMA_VERSION = 2
+
+
+def entry_locator_to_dict(locator: EntryLocator) -> Dict[str, Any]:
+    return {
+        "name": locator.name,
+        "kind": locator.kind,
+        "href": locator.href,
+        "data_id": locator.data_id,
+        "data_attr": locator.data_attr,
+        "occurrence": locator.occurrence,
+        "row_index": locator.row_index,
+        "class_name": locator.class_name,
+    }
+
+
+def _entry_locator_from_dict(value: Any) -> EntryLocator:
+    if not isinstance(value, dict):
+        raise ManifestValidationError("Manifest locator 不是对象")
+    name = value.get("name")
+    kind = value.get("kind")
+    if not isinstance(name, str) or not isinstance(kind, str):
+        raise ManifestValidationError("Manifest locator 缺少 name 或 kind")
+    occurrence = value.get("occurrence", 0)
+    row_index = value.get("row_index")
+    if not isinstance(occurrence, int) or (
+        row_index is not None and not isinstance(row_index, int)
+    ):
+        raise ManifestValidationError("Manifest locator occurrence/row_index 无效")
+    optional_strings = ("href", "data_id", "data_attr", "class_name")
+    for key in optional_strings:
+        item = value.get(key)
+        if item is not None and not isinstance(item, str):
+            raise ManifestValidationError(f"Manifest locator {key} 无效")
+    return EntryLocator(
+        name=name,
+        kind=kind,
+        href=value.get("href"),
+        data_id=value.get("data_id"),
+        data_attr=value.get("data_attr"),
+        occurrence=occurrence,
+        row_index=row_index,
+        class_name=value.get("class_name") or "",
+    )
+
+
+def folder_path_to_dict(path: FolderPath) -> Dict[str, Any]:
+    return {
+        "parts": list(path.parts),
+        "locators": [entry_locator_to_dict(locator) for locator in path.locators],
+    }
+
+
+def _folder_path_from_dict(value: Any) -> FolderPath:
+    if not isinstance(value, dict):
+        raise ManifestValidationError("Manifest folder_path 不是对象")
+    parts = value.get("parts")
+    locators = value.get("locators")
+    if not isinstance(parts, list) or not all(isinstance(part, str) for part in parts):
+        raise ManifestValidationError("Manifest folder_path.parts 无效")
+    if not isinstance(locators, list):
+        raise ManifestValidationError("Manifest folder_path.locators 无效")
+    return FolderPath(
+        parts=tuple(parts),
+        locators=tuple(_entry_locator_from_dict(locator) for locator in locators),
+    )
+
+
+def manifest_to_dict(manifest: ExportManifest) -> Dict[str, Any]:
+    """只序列化目录定位信息和统计，不序列化正文或浏览器隐私数据。"""
+
+    validate_manifest(manifest)
+    return {
+        "version": MANIFEST_SCHEMA_VERSION,
+        "folder_count": manifest.folder_count,
+        "document_count": manifest.document_count,
+        "unknown_count": manifest.unknown_count,
+        "documents": [
+            {
+                "id": document.id,
+                "title": document.title,
+                "folder_parts": list(document.folder_parts),
+                "folder_path": folder_path_to_dict(document.folder_path),
+                "href": document.href,
+                "locator": entry_locator_to_dict(document.locator),
+                "status": document.status,
+            }
+            for document in manifest.documents
+        ],
+    }
+
+
+def manifest_from_dict(value: Any) -> ExportManifest:
+    if not isinstance(value, dict):
+        raise ManifestValidationError("Manifest 根节点不是对象")
+    version = value.get("version", MANIFEST_SCHEMA_VERSION)
+    if version != MANIFEST_SCHEMA_VERSION:
+        raise ManifestValidationError(f"不支持的 Manifest 版本：{version}")
+    documents_value = value.get("documents")
+    if not isinstance(documents_value, list):
+        raise ManifestValidationError("Manifest documents 不是数组")
+
+    documents: List[ManifestDocument] = []
+    for item in documents_value:
+        if not isinstance(item, dict):
+            raise ManifestValidationError("Manifest 文档项不是对象")
+        document_id = item.get("id")
+        title = item.get("title")
+        folder_parts = item.get("folder_parts")
+        if not isinstance(document_id, str) or not isinstance(title, str):
+            raise ManifestValidationError("Manifest 文档缺少 id 或 title")
+        if not isinstance(folder_parts, list) or not all(
+            isinstance(part, str) for part in folder_parts
+        ):
+            raise ManifestValidationError("Manifest folder_parts 无效")
+        folder_path = _folder_path_from_dict(item.get("folder_path"))
+        locator = _entry_locator_from_dict(item.get("locator"))
+        href = item.get("href")
+        status = item.get("status", "pending")
+        if href is not None and not isinstance(href, str):
+            raise ManifestValidationError("Manifest href 无效")
+        if not isinstance(status, str):
+            raise ManifestValidationError("Manifest status 无效")
+        documents.append(
+            ManifestDocument(
+                id=document_id,
+                title=title,
+                folder_parts=tuple(folder_parts),
+                folder_path=folder_path,
+                locator=locator,
+                href=href,
+                status=status,
+            )
+        )
+
+    manifest = ExportManifest(
+        documents=documents,
+        folder_count=value.get("folder_count", 0),
+        document_count=value.get("document_count", len(documents)),
+        unknown_count=value.get("unknown_count", 0),
+    )
+    validate_manifest(manifest)
+    return manifest
+
+
+def write_manifest(manifest: ExportManifest, path: Path) -> Path:
+    """以 UTF-8 写出 Manifest；目标通常位于本次新的导出目录中。"""
+
+    payload = json.dumps(
+        manifest_to_dict(manifest),
+        ensure_ascii=False,
+        indent=2,
+    ) + "\n"
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(payload, encoding="utf-8", newline="\n")
+    return path
+
+
+def read_manifest(path: Path) -> ExportManifest:
+    path = Path(path)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ManifestValidationError(f"无法读取 Manifest：{path}") from exc
+    return manifest_from_dict(payload)
+
+
+def write_export_report(report: ExportReport, path: Path) -> Path:
+    """写出不包含正文的导出统计和失败摘要。"""
+
+    payload = json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n"
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(payload, encoding="utf-8", newline="\n")
+    return path
+
 
 
 def render_note_markdown(note: Note, exported_at: Optional[datetime] = None) -> str:
@@ -292,20 +708,26 @@ class MarkdownExporter:
         self.root.mkdir(parents=True, exist_ok=True)
         self._directory_names: Dict[str, Dict[str, str]] = {}
 
-    def _directory_component(self, parent: Path, original: str) -> str:
+    def _directory_component(
+        self,
+        parent: Path,
+        original: str,
+        stable_identity: Optional[str] = None,
+    ) -> str:
         parent_key = str(parent.resolve())
-        by_original = self._directory_names.setdefault(parent_key, {})
-        if original in by_original:
-            return by_original[original]
+        by_identity = self._directory_names.setdefault(parent_key, {})
+        identity = stable_identity or f"name:{original}"
+        if identity in by_identity:
+            return by_identity[identity]
 
         base = safe_component(original, default="未命名文件夹")
-        used = set(by_original.values())
+        used = set(by_identity.values())
         candidate = base
         index = 2
         while candidate in used:
             candidate = f"{base} ({index})"
             index += 1
-        by_original[original] = candidate
+        by_identity[identity] = candidate
         return candidate
 
     def _open_unique_file(self, directory: Path, original_stem: str) -> Tuple[Path, Any]:
@@ -319,10 +741,20 @@ class MarkdownExporter:
             except FileExistsError:
                 index += 1
 
-    def write_note(self, note: Note, folder_parts: Sequence[str]) -> Path:
+    def write_note(
+        self,
+        note: Note,
+        folder_parts: Sequence[str],
+        folder_locators: Optional[Sequence[EntryLocator]] = None,
+    ) -> Path:
+        if folder_locators is not None and len(folder_locators) != len(folder_parts):
+            raise ManifestValidationError("folder_locators 与 folder_parts 长度不一致")
         directory = self.root
-        for part in folder_parts:
-            component = self._directory_component(directory, part)
+        for index, part in enumerate(folder_parts):
+            stable_identity = None
+            if folder_locators is not None:
+                stable_identity = locator_identity(folder_locators[index])
+            component = self._directory_component(directory, part, stable_identity)
             directory = directory / component
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -384,6 +816,22 @@ class MubuDomReader:
         '[class*="node-item"]',
         '[class*="node-content"]',
     )
+    EDITOR_STRUCTURE_SELECTORS = (
+        '[contenteditable="true"]',
+        "[data-node-id]",
+        "[data-node]",
+        "[data-outline-node]",
+        "[data-level]",
+        "[data-depth]",
+        ".outline-item",
+        '[class*="outline-item"]',
+        '[class*="node-content"]',
+    )
+    EDITOR_NODE_SELECTOR = ", ".join(NODE_SELECTORS)
+    VIRTUAL_SCAN_MAX_STEPS = 2000
+    VIRTUAL_STABLE_INTERVAL_MS = 80
+    VIRTUAL_STABLE_ROUNDS = 2
+    VIRTUAL_STABLE_TIMEOUT_SECONDS = 2.0
 
     def __init__(self, page: Any, stop_event: threading.Event):
         self.page = page
@@ -400,11 +848,6 @@ class MubuDomReader:
         except Exception as exc:
             raise MubuExporterError("无法读取当前页面文本") from exc
 
-    def ensure_not_blocked(self) -> None:
-        text = self.body_text()
-        if is_blocked_text(text):
-            raise PageBlockedError("检测到验证码、访问限制或安全验证，未尝试绕过")
-
     def _has_visible_selector(self, selector: str) -> bool:
         try:
             locator = self.page.locator(selector)
@@ -416,11 +859,341 @@ class MubuDomReader:
             return False
         return False
 
+    def has_blocked_ui(self) -> bool:
+        """验证码判断必须有专用 UI 信号，不能只看正文关键词。"""
+
+        for selector in BLOCKED_UI_SELECTORS:
+            if self._has_visible_selector(selector):
+                return True
+
+        try:
+            page_title = clean_visible_text(self.page.title()).casefold()
+        except Exception:
+            page_title = ""
+        title_markers = ("captcha", "验证码", "人机验证", "安全验证", "challenge")
+        if (
+            page_title
+            and any(marker.casefold() in page_title for marker in title_markers)
+            and not is_document_route(str(self.page.url))
+            and not is_app_route(str(self.page.url))
+        ):
+            return True
+
+        try:
+            return bool(
+                self.page.evaluate(
+                    """
+                    () => {
+                      const markers = [
+                        '验证码', '人机验证', '安全验证', 'captcha',
+                        'challenge', '请完成验证'
+                      ];
+                      const visible = (el) => {
+                        const style = window.getComputedStyle(el);
+                        const rect = el.getBoundingClientRect();
+                        return style.display !== 'none' && style.visibility !== 'hidden' &&
+                          rect.width > 0 && rect.height > 0;
+                      };
+                      const candidates = document.querySelectorAll(
+                        '[role="dialog"], dialog, [class*="modal" i],
+                         [class*="overlay" i], [class*="challenge" i],
+                         [class*="verify" i]'
+                      );
+                      return Array.from(candidates).some((el) => {
+                        if (!visible(el)) return false;
+                        const text = (el.innerText || '').toLowerCase();
+                        return markers.some(marker => text.includes(marker.toLowerCase()));
+                      });
+                    }
+                    """
+                )
+            )
+        except Exception:
+            return False
+
+    def ensure_not_blocked(self) -> None:
+        if self.has_blocked_ui():
+            raise PageBlockedError("检测到验证码、访问限制或安全验证，未尝试绕过")
+
     def has_editor_content(self) -> bool:
         for selector in self.NODE_SELECTORS:
             if self._has_visible_selector(selector):
                 return True
         return self._has_visible_selector('[contenteditable="true"]')
+
+    def has_editor_structure(self) -> bool:
+        """只检查编辑器特有结构，避免把目录 treeitem 误判成正文。"""
+
+        return any(
+            self._has_visible_selector(selector)
+            for selector in self.EDITOR_STRUCTURE_SELECTORS
+        )
+
+    @staticmethod
+    def _find_editor_container_script() -> str:
+        return r"""
+        () => {
+          const visible = (el) => {
+            const style = window.getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' &&
+              rect.width > 0 && rect.height > 0;
+          };
+          const semantic = (el) => {
+            const role = (el.getAttribute('role') || '').toLowerCase();
+            const testid = (el.getAttribute('data-testid') || '').toLowerCase();
+            const cls = String(el.className || '').toLowerCase();
+            return role === 'main' || /editor|outline|document-content/.test(testid + ' ' + cls);
+          };
+          const scrollable = (el) => {
+            const style = window.getComputedStyle(el);
+            return (style.overflowY === 'auto' || style.overflowY === 'scroll' ||
+              style.overflow === 'auto' || style.overflow === 'scroll') &&
+              el.scrollHeight > el.clientHeight + 4;
+          };
+          const candidates = [
+            document.querySelector('main'),
+            document.querySelector('[role="main"]'),
+            document.querySelector('[contenteditable="true"]'),
+            document.querySelector('[data-testid*="editor" i]'),
+            document.querySelector('[class*="editor" i]'),
+            ...Array.from(document.querySelectorAll('*'))
+              .filter(el => semantic(el) || scrollable(el))
+          ].filter(Boolean);
+          const unique = Array.from(new Set(candidates));
+          let best = null;
+          let bestScore = -1;
+          for (const el of unique) {
+            if (!visible(el)) continue;
+            const isScroll = scrollable(el);
+            const isSemantic = semantic(el);
+            if (!isScroll && !isSemantic) continue;
+            const attrs = [
+              el.className || '', el.getAttribute('data-testid') || '',
+              el.getAttribute('aria-label') || ''
+            ].join(' ').toLowerCase();
+            let score = 0;
+            if (isScroll) score += 100;
+            if (isSemantic) score += 25;
+            if (/editor|outline/.test(attrs)) score += 40;
+            const rect = el.getBoundingClientRect();
+            score += Math.min(20, Math.max(0, Math.round((rect.width * rect.height) / 50000)));
+            if (score > bestScore) { best = el; bestScore = score; }
+          }
+          return best;
+        }
+        """
+
+    def _find_editor_scroll_container(self) -> Any:
+        try:
+            handle = self.page.evaluate_handle(self._find_editor_container_script())
+            if handle.as_element() is None:
+                handle.dispose()
+                return None
+            return handle
+        except Exception:
+            return None
+
+    @staticmethod
+    def _editor_scroll_state_script() -> str:
+        return """
+        el => ({
+          scrollTop: Number(el.scrollTop || 0),
+          scrollHeight: Number(el.scrollHeight || 0),
+          clientHeight: Number(el.clientHeight || 0)
+        })
+        """
+
+    @staticmethod
+    def _virtual_node_script() -> str:
+        return f"""
+        (container) => {{
+          const selector = {json.dumps(MubuDomReader.EDITOR_NODE_SELECTOR)};
+          const visible = (el) => {{
+            const style = window.getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' &&
+              rect.width > 0 && rect.height > 0;
+          }};
+          let elements = Array.from(container.querySelectorAll(selector));
+          const identified = elements.filter(el =>
+            el.hasAttribute('data-node-id') || el.hasAttribute('data-id') ||
+            el.hasAttribute('data-node') || el.hasAttribute('data-outline-node')
+          );
+          if (identified.length) elements = identified;
+          const levelOf = (el) => {{
+            const aria = el.getAttribute('aria-level');
+            if (aria && /^\\d+$/.test(aria)) return Math.max(0, Number(aria) - 1);
+            for (const attr of ['data-level', 'data-depth', 'data-indent']) {{
+              const value = el.getAttribute(attr);
+              if (value && /^\\d+$/.test(value)) return Number(value);
+            }}
+            return null;
+          }};
+          const imageUrlsOf = (el) => Array.from(el.querySelectorAll('img')).map(img => {{
+            const srcset = img.getAttribute('srcset') || '';
+            return img.currentSrc || img.getAttribute('data-src') ||
+              img.getAttribute('src') || (srcset.split(',')[0] || '').trim().split(' ')[0] || '';
+          }}).filter(Boolean);
+          const positionOf = (el) => {{
+            for (const attr of ['data-index', 'data-row-index', 'aria-posinset']) {{
+              const value = el.getAttribute(attr);
+              if (value && /^\\d+$/.test(value)) return Number(value);
+            }}
+            return null;
+          }};
+          return elements.filter(visible).map((el, index) => {{
+            const identity = el.getAttribute('data-node-id') ||
+              el.getAttribute('data-id') || el.getAttribute('data-node') ||
+              el.getAttribute('data-outline-node') || '';
+            return {{
+              identity,
+              text: (el.innerText || '').replace(/\\u00a0/g, ' ').trim(),
+              level: levelOf(el),
+              image_urls: imageUrlsOf(el),
+              position: positionOf(el),
+              local_index: index
+            }};
+          }});
+        }}
+        """
+
+    def _read_editor_scroll_state(self, container: Any) -> Dict[str, int]:
+        try:
+            raw = self.page.evaluate(self._editor_scroll_state_script(), container) or {}
+            return {
+                key: int(raw.get(key) or 0)
+                for key in ("scrollTop", "scrollHeight", "clientHeight")
+            }
+        except Exception as exc:
+            raise NoteExtractionError("无法读取笔记编辑器滚动状态") from exc
+
+    def _read_virtual_nodes(self, container: Any) -> List[Dict[str, Any]]:
+        try:
+            return self.page.evaluate(self._virtual_node_script(), container) or []
+        except Exception as exc:
+            raise NoteExtractionError("无法读取虚拟化笔记节点") from exc
+
+    def _set_editor_scroll_top(self, container: Any, top: int) -> None:
+        try:
+            self.page.evaluate(
+                "([el, value]) => { el.scrollTop = value; el.dispatchEvent(new Event('scroll')); }",
+                [container, max(0, int(top))],
+            )
+        except Exception as exc:
+            raise NoteExtractionError("无法滚动笔记编辑器") from exc
+
+    def _wait_editor_dom_stable(self, container: Any) -> None:
+        deadline = time.monotonic() + self.VIRTUAL_STABLE_TIMEOUT_SECONDS
+        previous: Optional[Tuple[Any, ...]] = None
+        stable_rounds = 0
+        while time.monotonic() < deadline:
+            self.check_stop()
+            state = self._read_editor_scroll_state(container)
+            nodes = self._read_virtual_nodes(container)
+            signature = tuple(
+                (
+                    str(node.get("identity") or ""),
+                    clean_visible_text(str(node.get("text") or "")),
+                    normalize_level(node.get("level"), None),
+                )
+                for node in nodes
+            )
+            current = (state["scrollHeight"], state["clientHeight"], signature)
+            if current == previous:
+                stable_rounds += 1
+                if stable_rounds >= self.VIRTUAL_STABLE_ROUNDS:
+                    return
+            else:
+                previous = current
+                stable_rounds = 0
+            self.page.wait_for_timeout(self.VIRTUAL_STABLE_INTERVAL_MS)
+
+    def read_virtualized_outline(self) -> List[OutlineNode]:
+        """逐屏读取长笔记，兼容 DOM 只保留当前约几十个节点的编辑器。"""
+
+        self.check_stop()
+        container_handle = self._find_editor_scroll_container()
+        if container_handle is None:
+            return []
+        container = container_handle.as_element()
+        if container is None:
+            container_handle.dispose()
+            return []
+        try:
+            state = self._read_editor_scroll_state(container)
+            if state["clientHeight"] <= 0 or state["scrollHeight"] <= int(
+                state["clientHeight"] * 1.5
+            ):
+                return []
+            self._set_editor_scroll_top(container, 0)
+            self._wait_editor_dom_stable(container)
+            collected: Dict[str, OutlineNode] = {}
+            stable_bottom_rounds = 0
+
+            for _ in range(self.VIRTUAL_SCAN_MAX_STEPS):
+                self.check_stop()
+                raw_nodes = self._read_virtual_nodes(container)
+                before = len(collected)
+                for raw in raw_nodes:
+                    text = clean_visible_text(str(raw.get("text") or ""))
+                    images = [
+                        str(url).strip()
+                        for url in raw.get("image_urls") or []
+                        if str(url).strip()
+                    ]
+                    if not text and not images:
+                        continue
+                    identity = str(raw.get("identity") or "")
+                    if not identity:
+                        level = normalize_level(raw.get("level"), None)
+                        fallback = f"{level}|{text}|{' '.join(images)}"
+                        position = raw.get("position")
+                        if position is not None:
+                            identity = f"fallback:{fallback}|position:{position}"
+                        else:
+                            identity = f"fallback:{fallback}"
+                    if identity in collected:
+                        continue
+                    collected[identity] = OutlineNode(
+                        text=text,
+                        level=normalize_level(raw.get("level"), None),
+                        image_urls=list(dict.fromkeys(images)),
+                    )
+
+                state = self._read_editor_scroll_state(container)
+                at_bottom = (
+                    state["scrollHeight"] <= state["clientHeight"] + 2
+                    or state["scrollTop"] + state["clientHeight"]
+                    >= state["scrollHeight"] - 2
+                )
+                if at_bottom:
+                    if len(collected) == before:
+                        stable_bottom_rounds += 1
+                    else:
+                        stable_bottom_rounds = 0
+                    if stable_bottom_rounds >= 3:
+                        break
+                else:
+                    stable_bottom_rounds = 0
+                step = max(200, int(state["clientHeight"] * 0.65))
+                target = min(
+                    state["scrollTop"] + step,
+                    max(state["scrollTop"], state["scrollHeight"] - state["clientHeight"]),
+                )
+                if target <= state["scrollTop"] + 1:
+                    self.page.wait_for_timeout(self.VIRTUAL_STABLE_INTERVAL_MS)
+                    continue
+                self._set_editor_scroll_top(container, target)
+                self._wait_editor_dom_stable(container)
+            else:
+                raise NoteExtractionError("长笔记虚拟节点扫描超过最大步数")
+            return list(collected.values())
+        finally:
+            try:
+                container_handle.dispose()
+            except Exception:
+                pass
 
     def wait_for_editor(self, timeout_seconds: float = 10.0) -> None:
         deadline = time.monotonic() + timeout_seconds
@@ -605,7 +1378,13 @@ class MubuDomReader:
         title = self._extract_title(title_hint)
         nodes: List[OutlineNode] = []
 
+        virtualized_nodes = self.read_virtualized_outline()
+        if virtualized_nodes:
+            nodes = virtualized_nodes
+
         for selector in self.NODE_SELECTORS:
+            if nodes:
+                break
             records = self._read_records(selector)
             meaningful = [item for item in records if item["text"] or item["image_urls"]]
             if not meaningful:
@@ -807,8 +1586,1281 @@ class MubuListReader:
         return list(collected.values())
 
 
+class DocumentListAdapter:
+    """读取当前目录的真实文档列表，支持逐屏扫描虚拟列表。"""
+
+    ROW_SELECTOR = ", ".join(
+        (
+            "a[href]",
+            '[role="treeitem"]',
+            '[role="listitem"]',
+            '[data-folder-id]',
+            '[data-document-id]',
+            '[data-id]',
+            '[data-type]',
+            '[data-testid*="folder"]',
+            '[data-testid*="document"]',
+            '[data-testid*="row"]',
+            '[class*="folder-item"]',
+            '[class*="document-item"]',
+            '[class*="file-item"]',
+            '[class*="row-item"]',
+            '[class*="list-item"]',
+            '[class*="item"]',
+        )
+    )
+    MAX_SCAN_STEPS = 2000
+    DOM_STABLE_INTERVAL_MS = 150
+    DOM_STABLE_ROUNDS = 2
+    DOM_STABLE_TIMEOUT_SECONDS = 2.0
+
+    def __init__(self, page: Any, stop_event: threading.Event):
+        self.page = page
+        self.stop_event = stop_event
+        self._container: Any = None
+
+    def _check_stop(self) -> None:
+        if self.stop_event.is_set():
+            raise StopRequested("用户请求停止")
+
+    @staticmethod
+    def _find_container_script() -> str:
+        return r"""
+        () => {
+          const visible = (el) => {
+            const style = window.getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' &&
+              rect.width > 0 && rect.height > 0;
+          };
+          const semantic = (el) => {
+            const role = (el.getAttribute('role') || '').toLowerCase();
+            const testid = (el.getAttribute('data-testid') || '').toLowerCase();
+            const cls = String(el.className || '').toLowerCase();
+            return role === 'main' || role === 'list' || role === 'tree' ||
+              /main|list|tree|document|library|folder|content/.test(testid + ' ' + cls);
+          };
+          const scrollable = (el) => {
+            const style = window.getComputedStyle(el);
+            return (style.overflowY === 'auto' || style.overflowY === 'scroll' ||
+              style.overflow === 'auto' || style.overflow === 'scroll') &&
+              el.scrollHeight > el.clientHeight + 4;
+          };
+          const candidates = [
+            document.querySelector('main'),
+            document.querySelector('[role="main"]'),
+            document.querySelector('[role="list"]'),
+            document.querySelector('[role="tree"]'),
+            ...Array.from(document.querySelectorAll('*'))
+              .filter(el => semantic(el) || scrollable(el))
+          ].filter(Boolean);
+          const unique = Array.from(new Set(candidates));
+          let best = null;
+          let bestScore = -1;
+          for (const el of unique) {
+            if (!visible(el)) continue;
+            const role = (el.getAttribute('role') || '').toLowerCase();
+            const testid = (el.getAttribute('data-testid') || '').toLowerCase();
+            const cls = String(el.className || '').toLowerCase();
+            const isScroll = scrollable(el);
+            const isSemantic = semantic(el);
+            if (!isScroll && !isSemantic) continue;
+            let score = 0;
+            if (isScroll) score += 100;
+            if (role === 'list' || role === 'tree') score += 35;
+            if (role === 'main') score += 20;
+            if (/document|library|folder|list|tree/.test(testid + ' ' + cls)) score += 25;
+            const rect = el.getBoundingClientRect();
+            score += Math.min(20, Math.max(0, Math.round((rect.width * rect.height) / 50000)));
+            if (score > bestScore) { best = el; bestScore = score; }
+          }
+          return best || document.scrollingElement || document.documentElement;
+        }
+        """
+
+    def find_scroll_container(self) -> Any:
+        """只选择一个列表容器，不把页面中所有可滚动元素一起滚动。"""
+
+        self._check_stop()
+        try:
+            handle = self.page.evaluate_handle(self._find_container_script())
+            valid = handle.evaluate("el => Boolean(el && el.nodeType === 1)")
+            if not valid:
+                raise ListContainerNotFoundError("未找到文档列表滚动容器")
+        except ListContainerNotFoundError:
+            raise
+        except Exception as exc:
+            raise ListContainerNotFoundError("未找到文档列表滚动容器") from exc
+        if self._container is not None:
+            try:
+                self._container.dispose()
+            except Exception:
+                pass
+        self._container = handle
+        return handle
+
+    @staticmethod
+    def _state_script() -> str:
+        return """
+        el => ({
+          scrollTop: Number(el.scrollTop || 0),
+          scrollHeight: Number(el.scrollHeight || 0),
+          clientHeight: Number(el.clientHeight || 0),
+          clientWidth: Number(el.clientWidth || 0)
+        })
+        """
+
+    def _read_scroll_state(self, container: Any) -> Dict[str, int]:
+        try:
+            raw = self.page.evaluate(self._state_script(), container) or {}
+        except Exception as exc:
+            raise ListContainerNotFoundError("无法读取文档列表滚动状态") from exc
+        return {
+            key: int(raw.get(key) or 0)
+            for key in ("scrollTop", "scrollHeight", "clientHeight", "clientWidth")
+        }
+
+    def _set_scroll_top(self, container: Any, top: int) -> None:
+        self._check_stop()
+        try:
+            self.page.evaluate(
+                """
+                ([el, value]) => {
+                  el.scrollTop = value;
+                  el.dispatchEvent(new Event('scroll', {bubbles: false}));
+                }
+                """,
+                [container, max(0, int(top))],
+            )
+        except Exception as exc:
+            raise ListContainerNotFoundError("无法滚动文档列表") from exc
+
+    @staticmethod
+    def _row_script() -> str:
+        return f"""
+        (container) => {{
+          const selector = {json.dumps(DocumentListAdapter.ROW_SELECTOR)};
+          const visible = (el) => {{
+            const style = window.getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' &&
+              rect.width > 0 && rect.height > 0;
+          }};
+          const candidates = Array.from(container.querySelectorAll(selector));
+          const candidateSet = new Set(candidates);
+          const topLevel = candidates.filter((el) => {{
+            let parent = el.parentElement;
+            while (parent && parent !== container) {{
+              if (candidateSet.has(parent)) return false;
+              parent = parent.parentElement;
+            }}
+            return true;
+          }});
+          const firstValue = (el, attrs) => {{
+            for (const attr of attrs) {{
+              const value = el.getAttribute(attr);
+              if (value) return {{attr, value}};
+            }}
+            return {{attr: null, value: null}};
+          }};
+          const rowPosition = (el) => {{
+            for (const attr of ['data-index', 'data-row-index', 'aria-posinset']) {{
+              const value = el.getAttribute(attr);
+              if (value && /^\\d+$/.test(value)) {{
+                const parsed = Number(value);
+                return attr === 'aria-posinset' ? parsed - 1 : parsed;
+              }}
+            }}
+            return null;
+          }};
+          return topLevel.filter(visible).map((el, index) => {{
+            const link = el.matches('a[href]') ? el : el.querySelector('a[href]');
+            const identityAttr = firstValue(el, [
+              'data-id', 'data-folder-id', 'data-document-id', 'data-node-id'
+            ]);
+            const text = (el.innerText || '').replace(/\\u00a0/g, ' ')
+              .split('\\n').map(x => x.trim()).filter(Boolean).slice(0, 3).join(' ');
+            return {{
+              text,
+              href: link ? link.getAttribute('href') : null,
+              data_attr: identityAttr.attr,
+              data_id: identityAttr.value,
+              data_type: el.getAttribute('data-type') || '',
+              data_folder_id: el.getAttribute('data-folder-id') || '',
+              data_document_id: el.getAttribute('data-document-id') || '',
+              class_name: String(el.className || ''),
+              role: el.getAttribute('role') || '',
+              aria: el.getAttribute('aria-label') || '',
+              title: el.getAttribute('title') || '',
+              testid: el.getAttribute('data-testid') || '',
+              row_index: rowPosition(el),
+              local_index: index
+            }};
+          }});
+        }}
+        """
+
+    def _read_raw_rows(self, container: Any) -> List[Dict[str, Any]]:
+        self._check_stop()
+        try:
+            return self.page.evaluate(self._row_script(), container) or []
+        except Exception as exc:
+            raise ListContainerNotFoundError("无法读取文档列表行") from exc
+
+    def _wait_until_dom_stable(self, container: Any) -> None:
+        deadline = time.monotonic() + self.DOM_STABLE_TIMEOUT_SECONDS
+        previous: Optional[Tuple[Any, ...]] = None
+        stable_rounds = 0
+        while time.monotonic() < deadline:
+            self._check_stop()
+            state = self._read_scroll_state(container)
+            rows = self._read_raw_rows(container)
+            row_signature = tuple(
+                (
+                    str(row.get("data_attr") or ""),
+                    str(row.get("data_id") or ""),
+                    str(row.get("row_index") if row.get("row_index") is not None else ""),
+                    clean_visible_text(str(row.get("text") or "")),
+                )
+                for row in rows
+            )
+            current = (
+                state["scrollHeight"],
+                state["clientHeight"],
+                len(rows),
+                row_signature,
+            )
+            if current == previous:
+                stable_rounds += 1
+                if stable_rounds >= self.DOM_STABLE_ROUNDS:
+                    return
+            else:
+                previous = current
+                stable_rounds = 0
+            self.page.wait_for_timeout(self.DOM_STABLE_INTERVAL_MS)
+
+    @staticmethod
+    def _classify_row(raw: Dict[str, Any], href: Optional[str]) -> str:
+        data_type = str(raw.get("data_type") or "").casefold()
+        class_name = " ".join(
+            str(raw.get(key) or "")
+            for key in ("class_name", "role", "aria", "title", "testid")
+        ).casefold()
+        path = route_path(href or "")
+        is_folder_route = path == "/folder" or path.startswith(("/folder/", "/directory/", "/list/"))
+        is_document_route_value = is_document_route(href or "")
+        if (
+            raw.get("data_folder_id")
+            or data_type in {"folder", "directory"}
+            or is_folder_route
+            or any(word in class_name for word in ("folder", "directory"))
+        ):
+            return "folder"
+        if (
+            raw.get("data_document_id")
+            or data_type in {"document", "doc", "file", "note"}
+            or is_document_route_value
+            or any(word in class_name for word in ("document", "doc-item", "file-item", "note"))
+        ):
+            return "document"
+        return "unknown"
+
+    def _entries_from_rows(
+        self,
+        raw_rows: Sequence[Dict[str, Any]],
+        current_url: str,
+        occurrences: Dict[Tuple[str, str], int],
+        seen_keys: set[str],
+    ) -> List[ScannedEntry]:
+        result: List[ScannedEntry] = []
+        for raw in raw_rows:
+            name = clean_visible_text(str(raw.get("text") or ""))
+            if not name or name in NAV_NAMES or len(name) > 240:
+                continue
+            href = _same_origin_url(current_url, str(raw.get("href") or ""))
+            data_id = str(raw.get("data_id") or "") or None
+            data_attr = str(raw.get("data_attr") or "") or None
+            kind = self._classify_row(raw, href)
+            position = raw.get("row_index")
+            try:
+                row_index = int(position) if position is not None else None
+            except (TypeError, ValueError):
+                row_index = None
+
+            if href:
+                dedup_key = f"href:{href}"
+            elif data_attr and data_id:
+                dedup_key = f"{data_attr}:{data_id}"
+            elif data_id:
+                dedup_key = f"data-id:{data_id}"
+            elif row_index is not None:
+                dedup_key = f"position:{kind}:{row_index}"
+            else:
+                base = (kind, name)
+                occurrence = occurrences.get(base, 0)
+                dedup_key = f"fallback:{kind}:{name}:{occurrence}"
+
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            base = (kind, name)
+            occurrence = occurrences.get(base, 0)
+            occurrences[base] = occurrence + 1
+            locator = EntryLocator(
+                name=name,
+                kind=kind,
+                href=href,
+                data_id=data_id,
+                data_attr=data_attr,
+                occurrence=occurrence,
+                row_index=row_index,
+                class_name=str(raw.get("class_name") or ""),
+            )
+            result.append(
+                ScannedEntry(
+                    name=name,
+                    kind=kind,
+                    locator=locator,
+                    identity=locator_identity(locator),
+                )
+            )
+        return result
+
+    @staticmethod
+    def _locators_match(candidate: EntryLocator, target: EntryLocator) -> bool:
+        """比较重新扫描得到的 locator，不依赖旧的 Playwright Locator。"""
+
+        if target.href:
+            return candidate.href == target.href
+        if target.data_attr and target.data_id:
+            return (
+                candidate.data_attr == target.data_attr
+                and candidate.data_id == target.data_id
+            )
+        if target.data_id:
+            return candidate.data_id == target.data_id
+        if target.row_index is not None:
+            return (
+                candidate.row_index == target.row_index
+                and candidate.name == target.name
+                and candidate.kind == target.kind
+            )
+        return (
+            candidate.name == target.name
+            and candidate.kind == target.kind
+            and candidate.occurrence == target.occurrence
+        )
+
+    @staticmethod
+    def _entry_element_script() -> str:
+        return f"""
+        (args) => {{
+          const selector = {json.dumps(DocumentListAdapter.ROW_SELECTOR)};
+          const target = args.target || {{}};
+          const visible = (el) => {{
+            const style = window.getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' &&
+              rect.width > 0 && rect.height > 0;
+          }};
+          const candidates = Array.from(args.container.querySelectorAll(selector));
+          const candidateSet = new Set(candidates);
+          const topLevel = candidates.filter((el) => {{
+            let parent = el.parentElement;
+            while (parent && parent !== args.container) {{
+              if (candidateSet.has(parent)) return false;
+              parent = parent.parentElement;
+            }}
+            return true;
+          }}).filter(visible);
+          const textOf = (el) => (el.innerText || '').replace(/\\u00a0/g, ' ')
+            .split('\\n').map(x => x.trim()).filter(Boolean).slice(0, 3).join(' ');
+          const rowIndexOf = (el) => {{
+            for (const attr of ['data-index', 'data-row-index', 'aria-posinset']) {{
+              const value = el.getAttribute(attr);
+              if (value && /^\\d+$/.test(value)) {{
+                const parsed = Number(value);
+                return attr === 'aria-posinset' ? parsed - 1 : parsed;
+              }}
+            }}
+            return null;
+          }};
+          const kindOf = (el) => {{
+            const type = (el.getAttribute('data-type') || '').toLowerCase();
+            const classes = [
+              el.className || '', el.getAttribute('role') || '',
+              el.getAttribute('aria-label') || '', el.getAttribute('title') || '',
+              el.getAttribute('data-testid') || ''
+            ].join(' ').toLowerCase();
+            const link = el.matches('a[href]') ? el : el.querySelector('a[href]');
+            const href = link ? (link.getAttribute('href') || '') : '';
+            if (el.getAttribute('data-folder-id') || type === 'folder' ||
+                type === 'directory' || /folder|directory/.test(classes) ||
+                /^\\/(folder|directory|list)(\\/|$)/i.test(href)) return 'folder';
+            if (el.getAttribute('data-document-id') ||
+                ['document', 'doc', 'file', 'note'].includes(type) ||
+                /document|doc-item|file-item|note/.test(classes) ||
+                /^\\/(doc|document)(\\/|$)/i.test(href)) return 'document';
+            return 'unknown';
+          }};
+          const hrefOf = (el) => {{
+            const link = el.matches('a[href]') ? el : el.querySelector('a[href]');
+            return link ? (link.getAttribute('href') || '') : '';
+          }};
+          const hrefMatches = (el) => {{
+            if (!target.href) return false;
+            const raw = hrefOf(el);
+            if (!raw) return false;
+            if (raw === target.href) return true;
+            try {{
+              const wanted = new URL(target.href);
+              const rawUrl = new URL(raw, window.location.href);
+              return wanted.href === rawUrl.href || wanted.pathname === rawUrl.pathname;
+            }} catch (_) {{
+              return raw === target.href;
+            }}
+          }};
+          const dataMatches = (el) => {{
+            if (target.data_attr && target.data_id &&
+                el.getAttribute(target.data_attr) === target.data_id) return true;
+            return Boolean(target.data_id && (
+              el.getAttribute('data-id') === target.data_id ||
+              el.getAttribute('data-folder-id') === target.data_id ||
+              el.getAttribute('data-document-id') === target.data_id ||
+              el.getAttribute('data-node-id') === target.data_id
+            ));
+          }};
+          let matches = topLevel.filter(el => hrefMatches(el) || dataMatches(el));
+          if (!matches.length && target.row_index !== null && target.row_index !== undefined) {{
+            matches = topLevel.filter(el => rowIndexOf(el) === Number(target.row_index));
+          }}
+          if (matches.length) return matches[0];
+          const named = topLevel.filter(el => textOf(el) === target.name && kindOf(el) === target.kind);
+          return named[Number(target.occurrence || 0)] || null;
+        }}
+        """
+
+    def find_entry_element(
+        self,
+        locator: EntryLocator,
+        current_url: Optional[str] = None,
+    ) -> Any:
+        """逐屏寻找入口并返回当前 DOM 的 ElementHandle。"""
+
+        self._check_stop()
+        container = self.find_scroll_container()
+        self._set_scroll_top(container, 0)
+        self._wait_until_dom_stable(container)
+        current_url = current_url or str(self.page.url)
+        occurrences: Dict[Tuple[str, str], int] = {}
+        seen_keys: set[str] = set()
+        stable_bottom_rounds = 0
+
+        for _ in range(self.MAX_SCAN_STEPS):
+            self._check_stop()
+            raw_rows = self._read_raw_rows(container)
+            batch = self._entries_from_rows(raw_rows, current_url, occurrences, seen_keys)
+            matched = next(
+                (
+                    entry
+                    for entry in batch
+                    if self._locators_match(entry.locator, locator)
+                ),
+                None,
+            )
+            if matched is not None:
+                target = {
+                    "name": matched.locator.name,
+                    "kind": matched.locator.kind,
+                    "href": matched.locator.href,
+                    "data_id": matched.locator.data_id,
+                    "data_attr": matched.locator.data_attr,
+                    "occurrence": matched.locator.occurrence,
+                    "row_index": matched.locator.row_index,
+                }
+                try:
+                    handle = self.page.evaluate_handle(
+                        self._entry_element_script(),
+                        {"container": container, "target": target},
+                    )
+                    element = handle.as_element()
+                    if element is not None:
+                        return element
+                    handle.dispose()
+                except Exception as exc:
+                    raise EntryNotFoundError(
+                        f"无法在当前目录定位入口：{safe_component(locator.name)}"
+                    ) from exc
+
+            state = self._read_scroll_state(container)
+            at_bottom = (
+                state["scrollHeight"] <= state["clientHeight"] + 2
+                or state["scrollTop"] + state["clientHeight"] >= state["scrollHeight"] - 2
+            )
+            if at_bottom:
+                stable_bottom_rounds += 1
+                if stable_bottom_rounds >= 3:
+                    break
+            else:
+                stable_bottom_rounds = 0
+            step = max(200, int(state["clientHeight"] * 0.65))
+            target_top = min(
+                state["scrollTop"] + step,
+                max(state["scrollTop"], state["scrollHeight"] - state["clientHeight"]),
+            )
+            if target_top <= state["scrollTop"] + 1:
+                self.page.wait_for_timeout(self.DOM_STABLE_INTERVAL_MS)
+                continue
+            self._set_scroll_top(container, target_top)
+            self._wait_until_dom_stable(container)
+        raise EntryNotFoundError(f"当前目录中没有入口：{safe_component(locator.name)}")
+
+    def scan_current_folder(
+        self,
+        path: FolderPath = FolderPath(),
+        current_url: Optional[str] = None,
+    ) -> FolderSnapshot:
+        """从顶部逐屏读取当前目录，直到底部连续多轮无新入口。"""
+
+        self._check_stop()
+        container = self.find_scroll_container()
+        self._set_scroll_top(container, 0)
+        self._wait_until_dom_stable(container)
+        current_url = current_url or str(self.page.url)
+        entries: Dict[str, ScannedEntry] = {}
+        occurrences: Dict[Tuple[str, str], int] = {}
+        seen_keys: set[str] = set()
+        stable_bottom_rounds = 0
+
+        for _ in range(self.MAX_SCAN_STEPS):
+            self._check_stop()
+            raw_rows = self._read_raw_rows(container)
+            batch = self._entries_from_rows(raw_rows, current_url, occurrences, seen_keys)
+            before = len(entries)
+            for entry in batch:
+                entries.setdefault(entry.identity, entry)
+            state = self._read_scroll_state(container)
+            at_bottom = (
+                state["scrollHeight"] <= state["clientHeight"] + 2
+                or state["scrollTop"] + state["clientHeight"] >= state["scrollHeight"] - 2
+            )
+            if at_bottom:
+                if len(entries) == before:
+                    stable_bottom_rounds += 1
+                else:
+                    stable_bottom_rounds = 0
+                if stable_bottom_rounds >= 3:
+                    break
+            else:
+                stable_bottom_rounds = 0
+
+            step = max(200, int(state["clientHeight"] * 0.65))
+            target = min(
+                state["scrollTop"] + step,
+                max(state["scrollTop"], state["scrollHeight"] - state["clientHeight"]),
+            )
+            if target <= state["scrollTop"] + 1:
+                self.page.wait_for_timeout(self.DOM_STABLE_INTERVAL_MS)
+                continue
+            self._set_scroll_top(container, target)
+            self._wait_until_dom_stable(container)
+        else:
+            raise ListContainerNotFoundError("文档列表扫描超过最大步数")
+
+        return FolderSnapshot.from_entries(path, list(entries.values()))
+
+
+class FolderNavigator:
+    """集中处理幕布 SPA 目录导航，并用快照确认点击确实改变了目录。"""
+
+    NAVIGATION_TIMEOUT_SECONDS = 10.0
+    NAVIGATION_POLL_INTERVAL_MS = 200
+
+    def __init__(
+        self,
+        page: Any,
+        stop_event: threading.Event,
+        root_url: Optional[str] = None,
+        log: Optional[Callable[[str, str], None]] = None,
+    ):
+        self.page = page
+        self.stop_event = stop_event
+        self.root_url = root_url
+        self.log = log or (lambda _level, _message: None)
+        self.list_adapter = DocumentListAdapter(page, stop_event)
+
+    def _check_stop(self) -> None:
+        if self.stop_event.is_set():
+            raise StopRequested("用户请求停止")
+
+    def _navigation_markers(self) -> Tuple[str, ...]:
+        """只读取目录标题/面包屑等导航标记，不读取编辑器正文。"""
+
+        try:
+            raw = self.page.evaluate(
+                """
+                () => {
+                  const selectors = [
+                    '[aria-label*="breadcrumb" i]',
+                    '[data-testid*="breadcrumb" i]',
+                    '[class*="breadcrumb" i]',
+                    'h1', 'h2'
+                  ];
+                  const values = [];
+                  for (const selector of selectors) {
+                    for (const el of document.querySelectorAll(selector)) {
+                      const style = window.getComputedStyle(el);
+                      const rect = el.getBoundingClientRect();
+                      if (style.display === 'none' || style.visibility === 'hidden' ||
+                          rect.width <= 0 || rect.height <= 0) continue;
+                      const text = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                      if (text) values.push(text);
+                    }
+                  }
+                  return Array.from(new Set(values)).slice(0, 8);
+                }
+                """
+            )
+            return tuple(clean_visible_text(str(value)) for value in (raw or []) if value)
+        except Exception:
+            return tuple()
+
+    def capture_snapshot(self, path: FolderPath = FolderPath()) -> FolderSnapshot:
+        self._check_stop()
+        return self.list_adapter.scan_current_folder(path, current_url=str(self.page.url))
+
+    @staticmethod
+    def _resolve_entry(snapshot: FolderSnapshot, locator: EntryLocator) -> ScannedEntry:
+        for entry in snapshot.entries:
+            if DocumentListAdapter._locators_match(entry.locator, locator):
+                return entry
+        raise EntryNotFoundError(f"当前目录中没有入口：{safe_component(locator.name)}")
+
+    def _click_current_entry(self, entry: ScannedEntry) -> None:
+        element = self.list_adapter.find_entry_element(
+            entry.locator,
+            current_url=str(self.page.url),
+        )
+        try:
+            element.scroll_into_view_if_needed(timeout=3000)
+            element.click(timeout=7000)
+        except Exception as exc:
+            raise MubuExporterError(
+                f"无法打开入口：{safe_component(entry.name)}"
+            ) from exc
+
+    @staticmethod
+    def _state_changed(
+        before: FolderSnapshot,
+        after: FolderSnapshot,
+        before_markers: Tuple[str, ...],
+        after_markers: Tuple[str, ...],
+    ) -> bool:
+        return before.fingerprint != after.fingerprint or before_markers != after_markers
+
+    def verify_navigation(
+        self,
+        before: FolderSnapshot,
+        after: FolderSnapshot,
+        before_markers: Tuple[str, ...] = tuple(),
+        after_markers: Tuple[str, ...] = tuple(),
+    ) -> bool:
+        if self._state_changed(before, after, before_markers, after_markers):
+            return True
+        raise NavigationStateUnchangedError(
+            f"点击入口后目录状态没有改变：{safe_component(before.path.parts[-1] if before.path.parts else '根目录')}"
+        )
+
+    def wait_for_snapshot_change(
+        self,
+        before: FolderSnapshot,
+        path: FolderPath,
+        before_markers: Tuple[str, ...],
+    ) -> FolderSnapshot:
+        deadline = time.monotonic() + self.NAVIGATION_TIMEOUT_SECONDS
+        last_error: Optional[Exception] = None
+        while time.monotonic() < deadline:
+            self._check_stop()
+            try:
+                after = self.capture_snapshot(path)
+                after_markers = self._navigation_markers()
+                if self._state_changed(before, after, before_markers, after_markers):
+                    return after
+            except StopRequested:
+                raise
+            except Exception as exc:
+                last_error = exc
+            self.page.wait_for_timeout(self.NAVIGATION_POLL_INTERVAL_MS)
+        if last_error is not None:
+            self.log(
+                "error",
+                f"等待目录状态变化失败：{type(last_error).__name__}",
+            )
+        raise NavigationStateUnchangedError(
+            f"点击入口后目录状态没有改变：{safe_component(path.parts[-1] if path.parts else '根目录')}"
+        )
+
+    def click_entry(
+        self,
+        entry: ScannedEntry,
+        before: Optional[FolderSnapshot] = None,
+    ) -> FolderSnapshot:
+        """在当前目录重新定位入口、点击，并等待目录快照变化。"""
+
+        self._check_stop()
+        before = before or self.capture_snapshot()
+        before_markers = self._navigation_markers()
+        self._click_current_entry(entry)
+        child_path = before.path.child(entry)
+        return self.wait_for_snapshot_change(before, child_path, before_markers)
+
+    def inspect_unknown(
+        self,
+        entry: ScannedEntry,
+        before: Optional[FolderSnapshot] = None,
+    ) -> Tuple[str, Optional[FolderSnapshot], Optional[str]]:
+        """点击弱分类入口，只判断页面结构，不读取正文。"""
+
+        self._check_stop()
+        before = before or self.capture_snapshot()
+        before_markers = self._navigation_markers()
+        self._click_current_entry(entry)
+        child_path = before.path.child(entry)
+        note_reader = MubuDomReader(self.page, self.stop_event)
+        deadline = time.monotonic() + self.NAVIGATION_TIMEOUT_SECONDS
+        last_error: Optional[Exception] = None
+
+        while time.monotonic() < deadline:
+            self._check_stop()
+            current_url = str(self.page.url)
+            if is_document_route(current_url) or note_reader.has_editor_structure():
+                href = safe_source_url(current_url) if is_document_route(current_url) else None
+                return "document", None, href
+            try:
+                after = self.capture_snapshot(child_path)
+                after_markers = self._navigation_markers()
+                if self._state_changed(before, after, before_markers, after_markers):
+                    return "folder", after, None
+            except StopRequested:
+                raise
+            except Exception as exc:
+                last_error = exc
+            self.page.wait_for_timeout(self.NAVIGATION_POLL_INTERVAL_MS)
+
+        if last_error is not None:
+            self.log("error", f"无法判断入口类型：{type(last_error).__name__}")
+        raise NavigationStateUnchangedError(
+            f"点击入口后没有出现新的目录或编辑器状态：{safe_component(entry.name)}"
+        )
+
+    def open_document_entry(self, entry: ScannedEntry) -> str:
+        """打开当前目录中的文档入口，不把文档页误当成下一个目录。"""
+
+        self._check_stop()
+        self._click_current_entry(entry)
+        note_reader = MubuDomReader(self.page, self.stop_event)
+        deadline = time.monotonic() + self.NAVIGATION_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            self._check_stop()
+            if is_document_route(str(self.page.url)) or note_reader.has_editor_structure():
+                return str(self.page.url)
+            self.page.wait_for_timeout(self.NAVIGATION_POLL_INTERVAL_MS)
+        raise NoteExtractionError(
+            f"打开笔记后没有识别到编辑器：{safe_component(entry.name)}"
+        )
+
+    def goto_root(self) -> FolderSnapshot:
+        """回到根目录；最终仍以可读取的根目录快照作为确认。"""
+
+        self._check_stop()
+        clicked_navigation = False
+        for scope_selector in ("nav", "aside", '[role="navigation"]'):
+            try:
+                locator = self.page.locator(scope_selector).get_by_text(
+                    "我的文档", exact=True
+                ).first
+                if locator.count() and locator.is_visible():
+                    locator.click(timeout=7000)
+                    clicked_navigation = True
+                    break
+            except Exception:
+                continue
+
+        if not clicked_navigation:
+            if not self.root_url:
+                return self.capture_snapshot(FolderPath())
+            try:
+                self.page.goto(
+                    self.root_url,
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                )
+            except PlaywrightTimeoutError as exc:
+                raise MubuExporterError("根目录页面加载超时") from exc
+            except PlaywrightError as exc:
+                raise MubuExporterError("根目录页面导航失败") from exc
+
+        deadline = time.monotonic() + self.NAVIGATION_TIMEOUT_SECONDS
+        last_error: Optional[Exception] = None
+        while time.monotonic() < deadline:
+            self._check_stop()
+            try:
+                return self.capture_snapshot(FolderPath())
+            except StopRequested:
+                raise
+            except Exception as exc:
+                last_error = exc
+                self.page.wait_for_timeout(self.NAVIGATION_POLL_INTERVAL_MS)
+        if last_error is not None:
+            raise MubuExporterError("根目录没有识别到文档列表") from last_error
+        raise MubuExporterError("根目录没有识别到文档列表")
+
+    def replay_path(self, path: FolderPath) -> FolderSnapshot:
+        """每次从根目录按 locator 点击链重放，避免复用过期 DOM 状态。"""
+
+        if len(path.parts) != len(path.locators):
+            raise NavigationStateUnchangedError("文件夹路径与点击链长度不一致")
+        snapshot = self.goto_root()
+        current_path = FolderPath()
+        for locator in path.locators:
+            self._check_stop()
+            entry = self._resolve_entry(snapshot, locator)
+            if entry.kind != "folder":
+                raise EntryNotFoundError(f"路径入口不是文件夹：{safe_component(entry.name)}")
+            snapshot = self.click_entry(entry, snapshot)
+            current_path = current_path.child(entry)
+        if (
+            current_path.parts != path.parts
+            or tuple(locator_identity(item) for item in current_path.locators)
+            != tuple(locator_identity(item) for item in path.locators)
+        ):
+            # 名称相同但 locator 已变化时，以真实重放结果为准并明确记录。
+            self.log("error", "重放后的文件夹路径与 Manifest 路径不一致")
+            raise NavigationStateUnchangedError("重放后的文件夹路径不一致")
+        return snapshot
+
+
+class LibraryScanner:
+    """只扫描目录结构并生成 Manifest，不读取笔记正文、不写导出文件。"""
+
+    MAX_FOLDER_DEPTH = MAX_FOLDER_DEPTH
+    MAX_STATES_PER_PATH = 3
+
+    def __init__(
+        self,
+        page: Any,
+        stop_event: threading.Event,
+        root_url: Optional[str] = None,
+        log: Optional[Callable[[str, str], None]] = None,
+        progress: Optional[Callable[[str], None]] = None,
+        navigator: Optional[FolderNavigator] = None,
+    ):
+        self.page = page
+        self.stop_event = stop_event
+        self.root_url = root_url
+        self.log = log or (lambda _level, _message: None)
+        self.progress = progress or (lambda _message: None)
+        self.navigator = navigator or FolderNavigator(
+            page,
+            stop_event,
+            root_url=root_url,
+            log=self.log,
+        )
+        self.partial_manifest = ExportManifest([], folder_count=0, document_count=0, unknown_count=0)
+
+    def _check_stop(self) -> None:
+        if self.stop_event.is_set():
+            raise StopRequested("用户请求停止")
+
+    @staticmethod
+    def _folder_path_key(path: FolderPath) -> str:
+        return "\x1f".join(locator_identity(locator) for locator in path.locators)
+
+    @classmethod
+    def _folder_state_key(cls, path: FolderPath, fingerprint: str) -> str:
+        return f"{cls._folder_path_key(path)}|{fingerprint}"
+
+    def _notify(self, message: str) -> None:
+        try:
+            self.progress(message)
+        except Exception:
+            pass
+
+    def _document_from_entry(
+        self,
+        folder_path: FolderPath,
+        entry: ScannedEntry,
+        href: Optional[str] = None,
+    ) -> ManifestDocument:
+        return ManifestDocument(
+            id=make_manifest_document_id(folder_path, entry.locator),
+            title=entry.name,
+            folder_parts=tuple(folder_path.parts),
+            folder_path=folder_path,
+            locator=entry.locator,
+            href=href if href is not None else entry.locator.href,
+        )
+
+    def scan(self, root_url: Optional[str] = None) -> ExportManifest:
+        """BFS 扫描根目录到所有子目录，正文阶段由 ExportRunner 单独完成。"""
+
+        self._check_stop()
+        if root_url is not None:
+            self.root_url = root_url
+        self.navigator.root_url = self.root_url
+        pending: List[FolderPath] = [FolderPath()]
+        queued_paths = {self._folder_path_key(FolderPath())}
+        seen_folder_states: set[str] = set()
+        path_state_counts: Dict[str, int] = {}
+        documents: List[ManifestDocument] = []
+        document_ids: set[str] = set()
+        folder_count = 0
+        unknown_count = 0
+
+        def sync_partial() -> None:
+            self.partial_manifest = ExportManifest(
+                documents=list(documents),
+                folder_count=folder_count,
+                document_count=len(documents),
+                unknown_count=unknown_count,
+            )
+
+        sync_partial()
+
+        while pending:
+            self._check_stop()
+            folder_path = pending.pop(0)
+            label = "/".join(folder_path.parts) or "根目录"
+            self._notify(f"正在扫描：{label}")
+            self.log("info", f"扫描文件夹：{label}")
+            try:
+                snapshot = self.navigator.replay_path(folder_path)
+            except StopRequested:
+                raise
+            except Exception as exc:
+                if not folder_path.parts:
+                    raise MubuExporterError("“我的文档”页面没有识别到文件夹或笔记入口") from exc
+                self.log("error", f"跳过文件夹 {label}：{type(exc).__name__}")
+                continue
+
+            path_key = self._folder_path_key(folder_path)
+            state_key = self._folder_state_key(folder_path, snapshot.fingerprint)
+            path_state_counts[path_key] = path_state_counts.get(path_key, 0) + 1
+            if state_key in seen_folder_states:
+                self.log("error", f"检测到重复目录状态，已跳过：{label}")
+                continue
+            if path_state_counts[path_key] > self.MAX_STATES_PER_PATH:
+                self.log("error", f"目录状态变化超过上限，已跳过：{label}")
+                continue
+            seen_folder_states.add(state_key)
+            if not snapshot.entries:
+                if not folder_path.parts:
+                    raise MubuExporterError("“我的文档”页面没有识别到文件夹或笔记入口")
+                self.log("error", f"文件夹没有识别到入口：{label}")
+                continue
+
+            for entry in snapshot.entries:
+                self._check_stop()
+                if entry.kind == "folder":
+                    child_path = folder_path.child(entry)
+                    if len(child_path.parts) > self.MAX_FOLDER_DEPTH:
+                        self.log(
+                            "error",
+                            f"跳过文件夹 {safe_component(entry.name)}：超过最大目录层级 {self.MAX_FOLDER_DEPTH}",
+                        )
+                        continue
+                    child_key = self._folder_path_key(child_path)
+                    if child_key not in queued_paths:
+                        queued_paths.add(child_key)
+                        pending.append(child_path)
+                        folder_count += 1
+                        sync_partial()
+                    continue
+
+                if entry.kind == "document":
+                    document = self._document_from_entry(folder_path, entry)
+                    if document.id not in document_ids:
+                        document_ids.add(document.id)
+                        documents.append(document)
+                        sync_partial()
+                    continue
+
+                unknown_count += 1
+                sync_partial()
+                try:
+                    result_kind, child_snapshot, note_href = self.navigator.inspect_unknown(
+                        entry,
+                        snapshot,
+                    )
+                    if result_kind == "document":
+                        document = self._document_from_entry(
+                            folder_path,
+                            entry,
+                            href=note_href,
+                        )
+                        if document.id not in document_ids:
+                            document_ids.add(document.id)
+                            documents.append(document)
+                            sync_partial()
+                    elif result_kind == "folder" and child_snapshot is not None:
+                        child_path = folder_path.child(entry)
+                        if len(child_path.parts) > self.MAX_FOLDER_DEPTH:
+                            self.log(
+                                "error",
+                                f"跳过文件夹 {safe_component(entry.name)}：超过最大目录层级 {self.MAX_FOLDER_DEPTH}",
+                            )
+                            continue
+                        child_key = self._folder_path_key(child_path)
+                        if child_key not in queued_paths:
+                            queued_paths.add(child_key)
+                            pending.append(child_path)
+                            folder_count += 1
+                            sync_partial()
+                except StopRequested:
+                    raise
+                except Exception as exc:
+                    self.log(
+                        "error",
+                        f"无法判断入口类型，已跳过 {safe_component(entry.name)}：{type(exc).__name__}",
+                    )
+
+        manifest = ExportManifest(
+            documents=documents,
+            folder_count=folder_count,
+            document_count=len(documents),
+            unknown_count=unknown_count,
+        )
+        self.partial_manifest = manifest
+        validate_manifest(manifest)
+        return manifest
+
+
+class ExportRunner:
+    """按扫描阶段生成的 Manifest 逐篇读取正文并写入本地。"""
+
+    def __init__(
+        self,
+        page: Any,
+        context: Any,
+        stop_event: threading.Event,
+        exporter: MarkdownExporter,
+        progress: Optional[Callable[[int, int, int, int, str], None]] = None,
+        log: Optional[Callable[[str, str], None]] = None,
+        navigator: Optional[FolderNavigator] = None,
+        root_url: Optional[str] = None,
+    ):
+        self.page = page
+        self.context = context or getattr(page, "context", None)
+        self.stop_event = stop_event
+        self.exporter = exporter
+        self.progress = progress or (lambda _processed, _total, _success, _failure, _message: None)
+        self.log = log or (lambda _level, _message: None)
+        self.root_url = root_url
+        self.navigator = navigator or FolderNavigator(
+            page,
+            stop_event,
+            root_url=root_url,
+            log=self.log,
+        )
+        self.note_page: Any = None
+
+    def _check_stop(self) -> None:
+        if self.stop_event.is_set():
+            raise StopRequested("用户请求停止")
+
+    def _get_note_page(self) -> Any:
+        if self.note_page is not None:
+            try:
+                if not self.note_page.is_closed():
+                    return self.note_page
+            except Exception:
+                pass
+        if self.context is None:
+            raise MubuExporterError("无法创建单篇导出标签页")
+        self.note_page = self.context.new_page()
+        return self.note_page
+
+    def _close_note_page(self) -> None:
+        try:
+            if self.note_page is not None and not self.note_page.is_closed():
+                self.note_page.close()
+        except Exception:
+            pass
+        self.note_page = None
+
+    def _navigate_note_page(self, page: Any, href: str) -> None:
+        self._check_stop()
+        try:
+            page.goto(href, wait_until="domcontentloaded", timeout=30000)
+        except PlaywrightTimeoutError as exc:
+            raise MubuExporterError("笔记页面加载超时") from exc
+        except PlaywrightError as exc:
+            raise MubuExporterError("笔记页面导航失败") from exc
+
+    def _read_and_write_note(
+        self,
+        page: Any,
+        document: ManifestDocument,
+    ) -> Path:
+        self._check_stop()
+        reader = MubuDomReader(page, self.stop_event)
+        reader.ensure_not_blocked()
+        reader.wait_for_editor()
+        note = reader.read_current_note(title_hint=document.title)
+        return self.exporter.write_note(
+            note,
+            document.folder_parts,
+            folder_locators=document.folder_path.locators,
+        )
+
+    def export_document(self, document: ManifestDocument) -> Path:
+        """导出一篇 Manifest 文档；无 href 时沿完整目录点击链定位。"""
+
+        self._check_stop()
+        if document.href:
+            note_page = self._get_note_page()
+            self._navigate_note_page(note_page, document.href)
+            return self._read_and_write_note(note_page, document)
+
+        self.navigator.root_url = self.root_url
+        snapshot = self.navigator.replay_path(document.folder_path)
+        entry = self.navigator._resolve_entry(snapshot, document.locator)
+        if entry.kind != "document":
+            raise EntryNotFoundError(
+                f"Manifest 入口不再是笔记：{safe_component(document.title)}"
+            )
+        self.navigator.open_document_entry(entry)
+        return self._read_and_write_note(self.page, document)
+
+    @staticmethod
+    def _is_retryable(exc: Exception) -> bool:
+        """只对临时页面状态错误重试，不重试验证码或用户停止。"""
+
+        if isinstance(exc, (StopRequested, PageBlockedError)):
+            return False
+        current: Optional[BaseException] = exc
+        retryable_names = {
+            "TimeoutError",
+            "PlaywrightTimeoutError",
+            "NavigationStateUnchangedError",
+            "NoteExtractionError",
+            "ListContainerNotFoundError",
+            "EntryNotFoundError",
+        }
+        while current is not None:
+            if type(current).__name__ in retryable_names:
+                return True
+            current = current.__cause__
+        return False
+
+    def run(
+        self,
+        manifest: ExportManifest,
+        report_path: Optional[Path] = None,
+    ) -> ExportReport:
+        """按 Manifest 导出，临时失败自动重试一次并生成报告。"""
+
+        validate_manifest(manifest)
+        started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        processed = 0
+        success = 0
+        failure = 0
+        retried = 0
+        failures: List[ExportFailure] = []
+        stopped = False
+        total = len(manifest.documents)
+        try:
+            for document in manifest.documents:
+                attempts = 0
+                path: Optional[Path] = None
+                last_error: Optional[Exception] = None
+                while attempts < 2:
+                    self._check_stop()
+                    attempts += 1
+                    try:
+                        path = self.export_document(document)
+                        last_error = None
+                        break
+                    except StopRequested:
+                        document.status = "stopped"
+                        stopped = True
+                        last_error = None
+                        break
+                    except Exception as exc:
+                        last_error = exc
+                        if attempts == 1 and self._is_retryable(exc):
+                            retried += 1
+                            self.log(
+                                "warning",
+                                f"准备重试：{safe_component(document.title)}（{type(exc).__name__}）",
+                            )
+                            self.progress(
+                                processed,
+                                total,
+                                success,
+                                failure,
+                                "正在重试失败项",
+                            )
+                            continue
+                        break
+
+                if stopped:
+                    break
+                processed += 1
+                if last_error is None and path is not None:
+                    document.status = "success"
+                    success += 1
+                    self.log(
+                        "info",
+                        f"成功：{safe_component(document.title)} -> {path.name}",
+                    )
+                    self.progress(processed, total, success, failure, "批量导出中")
+                    continue
+
+                document.status = "failed"
+                failure += 1
+                error_type = type(last_error).__name__ if last_error else "UnknownError"
+                failures.append(
+                    ExportFailure(
+                        document_id=document.id,
+                        title=document.title,
+                        folder_parts=tuple(document.folder_parts),
+                        error_type=error_type,
+                        attempts=attempts,
+                    )
+                )
+                self.log(
+                    "error",
+                    f"失败：{safe_component(document.title)}（{error_type}，尝试 {attempts} 次）",
+                )
+                self.progress(processed, total, success, failure, "批量导出失败")
+        except StopRequested:
+            stopped = True
+        finally:
+            self._close_note_page()
+
+        finished_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        report = ExportReport(
+            started_at=started_at,
+            finished_at=finished_at,
+            scan_folders=manifest.folder_count,
+            scan_documents=manifest.document_count,
+            scan_unknown=manifest.unknown_count,
+            processed=processed,
+            success=success,
+            failure=failure,
+            retried=retried,
+            failures=failures,
+            stopped=stopped,
+        )
+        if report_path is not None:
+            write_export_report(report, report_path)
+        return report
+
+
 class DiscoveryEngine:
-    """只发现链接和文件夹结构，不读取笔记正文。"""
+    """旧版兼容发现器；第二代批量流程已改用 LibraryScanner。"""
 
     def __init__(
         self,
@@ -1006,7 +3058,9 @@ class DiscoveryEngine:
 
 
 class BatchTraversal:
-    """在遍历文件夹时立即按单篇逻辑打开、读取并保存每篇笔记。
+    """旧版兼容批量遍历器，当前 BrowserController 不再调用。
+
+    历史行为是在遍历文件夹时立即按单篇逻辑打开、读取并保存每篇笔记。
 
     列表页负责文件夹导航；有稳定链接的笔记在独立标签页中依次打开，
     避免导出笔记时把当前文件夹列表反复切走。没有 href 的 SPA 行才会在列表页点击后读取。
@@ -1505,19 +3559,66 @@ class BrowserController:
             raise LoginRequiredError("请先在打开的幕布窗口手动登录")
         output_dir = make_run_directory(base)
         self._emit("output", path=str(output_dir))
-        discovery = DiscoveryEngine(
+        self._emit("progress", current=0, total=0, success=0, failure=0, message="正在扫描“我的文档”…")
+        root_url = str(page.url)
+        scanner = LibraryScanner(
             page,
             self.stop_event,
-            lambda level, message: self._log(level, message),
+            root_url=root_url,
+            log=lambda level, message: self._log(level, message),
+            progress=lambda message: self._emit(
+                "progress",
+                current=0,
+                total=0,
+                success=0,
+                failure=0,
+                message=message,
+            ),
         )
-        self._emit("progress", current=0, total=0, success=0, failure=0, message="正在扫描“我的文档”…")
-        root_url = discovery.open_my_documents()
-        exporter = MarkdownExporter(output_dir)
-        traversal = BatchTraversal(
+        try:
+            manifest = scanner.scan(root_url)
+        except StopRequested:
+            manifest = scanner.partial_manifest
+            write_manifest(manifest, output_dir / "manifest.json")
+            now = datetime.now().astimezone().isoformat(timespec="seconds")
+            write_export_report(
+                ExportReport(
+                    started_at=now,
+                    finished_at=now,
+                    scan_folders=manifest.folder_count,
+                    scan_documents=manifest.document_count,
+                    scan_unknown=manifest.unknown_count,
+                    processed=0,
+                    success=0,
+                    failure=0,
+                    retried=0,
+                    stopped=True,
+                ),
+                output_dir / "export_report.json",
+            )
+            self._log("info", "扫描阶段已停止；已写入当前 Manifest 和停止报告")
+            raise
+        write_manifest(manifest, output_dir / "manifest.json")
+        self._log(
+            "info",
+            f"扫描完成：文件夹 {manifest.folder_count}，笔记 {manifest.document_count}，未知入口 {manifest.unknown_count}",
+        )
+        self._emit(
+            "progress",
+            current=0,
+            total=manifest.document_count,
+            success=0,
+            failure=0,
+            message=(
+                f"扫描完成：文件夹 {manifest.folder_count}，"
+                f"笔记 {manifest.document_count}，未知入口 {manifest.unknown_count}"
+            ),
+        )
+        runner = ExportRunner(
             page,
             self.context,
             self.stop_event,
-            exporter,
+            MarkdownExporter(output_dir),
             lambda current, total, success, failure, message: self._emit(
                 "progress",
                 current=current,
@@ -1527,22 +3628,23 @@ class BrowserController:
                 message=message,
             ),
             lambda level, message: self._log(level, message),
+            root_url=root_url,
         )
-        processed, success, failure = traversal.run(root_url)
-        if self.stop_event.is_set():
-            raise StopRequested("用户已停止导出")
-        if processed == 0:
-            raise MubuExporterError("没有识别到可导出的笔记")
-        self._log("info", f"批量导出完成，共处理 {processed} 篇，成功 {success} 篇，失败 {failure} 篇")
-        total = processed
+        report = runner.run(manifest, output_dir / "export_report.json")
+        self._log(
+            "info",
+            f"批量导出完成，共处理 {report.processed} 篇，成功 {report.success} 篇，失败 {report.failure} 篇，重试 {report.retried} 篇",
+        )
         self._emit(
             "progress",
-            current=total,
-            total=total,
-            success=success,
-            failure=failure,
-            message="批量导出完成",
+            current=report.processed,
+            total=report.scan_documents,
+            success=report.success,
+            failure=report.failure,
+            message="批量导出已停止" if report.stopped else "批量导出完成",
         )
+        if report.stopped:
+            self._emit("done", stopped=True, message="任务已停止；报告和已导出文件已保留")
 
     def _run(self) -> None:
         try:

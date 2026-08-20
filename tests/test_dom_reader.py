@@ -1,7 +1,12 @@
 import threading
 import unittest
 
-from mubu_exporter import MubuDomReader, MubuListReader, render_note_markdown
+from mubu_exporter import (
+    MubuDomReader,
+    MubuListReader,
+    PageBlockedError,
+    render_note_markdown,
+)
 
 
 class DomReaderTests(unittest.TestCase):
@@ -79,6 +84,98 @@ class DomReaderTests(unittest.TestCase):
         names = {entry.name for entry in entries}
         self.assertIn("Unity入门", names)
         self.assertIn("1.Scene场景", names)
+
+    def test_read_1000_node_virtualized_outline(self):
+        self.page.set_content(
+            """
+            <style>
+              body { margin: 0; }
+              .editor-scroll {
+                position: relative;
+                height: 240px;
+                overflow-y: auto;
+              }
+              .spacer { position: relative; width: 100%; }
+              .node-content {
+                position: absolute;
+                left: 0;
+                right: 0;
+                height: 28px;
+              }
+            </style>
+            <main>
+              <h1>长笔记</h1>
+              <section class="editor-scroll" data-testid="editor">
+                <div class="spacer"></div>
+              </section>
+            </main>
+            <script>
+            (() => {
+              const total = 1000;
+              const rowHeight = 28;
+              const editor = document.querySelector('.editor-scroll');
+              const spacer = document.querySelector('.spacer');
+              spacer.style.height = `${total * rowHeight}px`;
+              function renderRows() {
+                const first = Math.max(0, Math.floor(editor.scrollTop / rowHeight) - 2);
+                const last = Math.min(total, first + 50);
+                spacer.replaceChildren();
+                for (let index = first; index < last; index += 1) {
+                  const node = document.createElement('div');
+                  node.className = 'node-content';
+                  node.dataset.nodeId = `node-${index}`;
+                  node.dataset.level = String(index % 3);
+                  node.style.top = `${index * rowHeight}px`;
+                  node.textContent = `主题节点 ${index}`;
+                  spacer.appendChild(node);
+                }
+              }
+              editor.addEventListener('scroll', renderRows);
+              renderRows();
+            })();
+            </script>
+            """
+        )
+        reader = MubuDomReader(self.page, threading.Event())
+        reader.VIRTUAL_STABLE_INTERVAL_MS = 5
+        reader.VIRTUAL_STABLE_TIMEOUT_SECONDS = 0.5
+
+        note = reader.read_current_note()
+        markdown = render_note_markdown(note)
+
+        self.assertEqual(len(note.nodes), 1000)
+        self.assertIn("主题节点 0", markdown)
+        self.assertIn("主题节点 999", markdown)
+
+    def test_blocked_words_in_note_body_do_not_trigger_blocked_page(self):
+        self.page.set_content(
+            """
+            <main class="editor">
+              <h1>验证码实现笔记</h1>
+              <div data-node-id="root">captcha、网站验证码和安全验证是普通正文内容</div>
+            </main>
+            """
+        )
+        reader = MubuDomReader(self.page, threading.Event())
+
+        reader.ensure_not_blocked()
+        note = reader.read_current_note()
+
+        self.assertEqual(note.title, "验证码实现笔记")
+
+    def test_visible_captcha_overlay_triggers_blocked_page(self):
+        self.page.set_content(
+            """
+            <main><div>普通页面</div></main>
+            <div id="captcha-overlay" style="display:block; width:300px; height:120px">
+              请完成验证码验证
+            </div>
+            """
+        )
+        reader = MubuDomReader(self.page, threading.Event())
+
+        with self.assertRaises(PageBlockedError):
+            reader.ensure_not_blocked()
 
 
 if __name__ == "__main__":

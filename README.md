@@ -1,89 +1,38 @@
-# 幕布笔记本地导出工具（MVP）
+# 幕布笔记本地导出工具（Batch V2 MVP）
 
-这是一个 Windows 桌面工具，使用 Python、Tkinter 和 Playwright，通过已经登录的幕布网页读取笔记，并把内容保存为本地 Markdown 文件。
+这是一个 Windows 桌面工具，使用 Python、Tkinter 和 Playwright，通过用户手动登录后的幕布可见页面读取笔记，并按幕布文件夹层级保存为 Markdown。
 
-当前版本定位为可运行的 MVP。它不使用幕布未公开 API，不创建 Token，不读取密码或浏览器存储，也不会修改幕布中的内容。
+当前实现以 `MUBUNOTEEXPORT_BATCH_V2_PLAN.md` 为准，批量流程已经改为：
 
-## 当前进度（2026-08-20）
+```text
+扫描全部目录 → 生成 manifest.json → 按 Manifest 导出 → 失败重试一次 → export_report.json
+```
 
-已完成：
+## 当前状态（2026-08-21）
 
-- Python + Tkinter 桌面界面。
-- 启动可见的 Playwright Chromium 浏览器窗口。
-- 用户手动登录幕布，不自动填写登录信息。
-- 能识别登录后从 `/home` 跳转到 `/app` 的标签页。
-- 单篇笔记读取、主题层级降级为 Markdown、图片保留原始 URL。
-- Markdown 文件头包含来源链接和导出时间。
-- Windows 文件名清理、同名文件自动加序号、不覆盖已有文件。
-- 每次任务使用新的时间戳导出目录。
-- 批量遍历的当前实现改为目录队列：处理每个目录前从根目录重新定位，使用完整点击链区分同一个 `/app` 路由下的不同目录状态。
-- 发现重复目录链或异常深度时跳过并记录错误，避免无限递归。
-- 支持停止任务，已经写入的文件保留。
-- 日志文件和界面进度、成功数量、失败数量。
+已完成 Step 1～Step 12 的本地实现和回归测试：
 
-目前仍需注意：
+- `DocumentListAdapter`：选择真实文档列表容器，逐屏滚动虚拟列表，不把侧栏一起滚动。
+- `FolderNavigator`：使用完整点击路径、`EntryLocator` 和 `FolderSnapshot`；点击后验证面包屑/标题或列表 fingerprint 变化。
+- `LibraryScanner`：只扫描目录和入口，不读取笔记正文、不写 Markdown。
+- `ExportRunner`：只根据 Manifest 读取正文；有 href 使用独立笔记标签页，无 href 重放目录路径后点击。
+- Manifest UTF-8 序列化、失败重试、停止状态和导出报告。
+- 长笔记虚拟化节点逐屏读取，图片只保留 URL，不下载图片。
+- Tkinter、手动登录、单篇导出、日志、停止任务和 Windows 安全文件写入继续保留。
 
-- 单篇导出和本地模拟页面测试已通过；真实幕布账号的批量导出仍可能因幕布实际 DOM、虚拟列表或 SPA 状态差异报错。当前代码已经针对“最后一个子文件夹重复嵌套”的问题增加了回归测试和队列遍历，但不能把它视为已经适配所有幕布页面版本。
-- 本次整理没有自动读取真实账号的全部内容，也没有自动启动真实批量导出。
-- 之前已经生成的错误导出目录不会被程序删除；新的任务会创建新的 `mubu_export_YYYYMMDD_HHMMSS` 目录。
+本地测试已覆盖普通多级目录、同 `/app` SPA、嵌套同名目录、500 条虚拟列表、非文档 item、href/无 href 笔记、点击无状态变化、长笔记虚拟化、验证码正文关键词误报、重试和停止任务。当前全量基线为 36 项测试通过。测试不会登录真实账号，也不会自动批量读取账号内容。
 
-## 功能范围
+## 安装与启动
 
-### 已包含
-
-1. 选择本地导出根目录。
-2. 打开幕布页面并等待用户手动登录。
-3. 从“我的文档”页面读取可见的文件夹、子文件夹和笔记入口。
-4. 单篇读取并导出 Markdown。
-5. 批量按文件夹层级保存，例如：
-
-   ```text
-   导出目录/
-   ├─ Unity入门/
-   │  ├─ 1.Unity界面基础/
-   │  │  └─ 1.Scene场景和Hierarchy层级窗口.md
-   │  └─ 2.Unity工作原理/
-   │     └─ 1.脚本基本规则.md
-   └─ 其他文件夹/
-      └─ 示例笔记.md
-   ```
-
-6. 保留主题层级；粗体、颜色等非核心样式降级为普通文本。
-7. 笔记图片不下载，只在 Markdown 中保留原始图片 URL。
-8. 遇到验证码、访问限制、无法识别的入口或单篇失败时记录错误并继续处理其他入口。
-
-### 明确不包含
-
-- Obsidian Vault 同步。
-- 增量同步。
-- 云端服务或数据库。
-- 自动登录。
-- API Token 管理或未公开 API 调用。
-- 图片下载。
-- 复杂 Markdown / 富文本格式转换。
-- 修改、移动或删除幕布内容。
-
-## 安全与隐私边界
-
-- 只读取 Playwright 页面中的可见 DOM、页面链接、主题文本和图片 `src`。
-- 不读取、导出或显示密码、Cookie、Token、`localStorage` 或其他浏览器存储。
-- 不创建 API Token，不上传笔记内容。
-- 只进行页面导航、展开和打开操作，不执行幕布编辑、移动、删除操作。
-- 日志只记录运行状态、入口名称、错误类型和本地输出路径，不记录笔记正文或浏览器存储。
-
-## 安装
-
-需要 Windows、Python 3.9 或更高版本，并保持网络可用以安装 Playwright Chromium。
-
-推荐直接双击：
+推荐在 Windows 中双击：
 
 ```text
 start.bat
 ```
 
-启动文件会在项目目录创建 `.venv`，安装依赖、安装 Chromium，然后运行主程序。
+它会创建 `.venv`、安装 `requirements.txt`、安装 Playwright Chromium，然后启动程序。
 
-也可以手动执行：
+手动安装也可以使用：
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -91,86 +40,125 @@ python -m playwright install chromium
 python mubu_exporter.py
 ```
 
-## 使用方法
+## 使用流程
 
-1. 启动程序，等待幕布浏览器窗口打开。
-2. 在浏览器窗口中手动登录幕布。
-3. 登录完成后点击“检查登录状态”。如果登录页仍停留在 `/home`，工具会优先寻找登录后的 `/app` 标签页。
-4. 在幕布中打开一篇笔记，先点击“导出当前笔记（单篇测试）”。
-5. 确认单篇导出成功后，选择本地目录，点击“开始批量导出”，并确认批量操作。
-6. 批量任务会在所选目录下创建新的时间戳目录；有稳定链接的笔记会在独立标签页中依次打开并复用单篇读取逻辑，无稳定链接的 SPA 入口会在当前页面点击后读取。
-7. 需要中止时点击“停止当前任务”。已经导出的文件不会删除。
+1. 启动工具，等待可见的幕布浏览器窗口打开。
+2. 在浏览器中手动登录幕布。工具不会填写或读取密码。
+3. 登录后点击“检查登录状态”。工具会优先使用登录后的 `/app` 标签页，不把 `/home` 登录页当作文档页。
+4. 先在幕布中打开一篇笔记，点击“导出当前笔记（单篇测试）”。
+5. 选择本地导出根目录，点击“开始批量导出”，并确认操作。
+6. 批量任务会先扫描目录并写出 Manifest，然后逐篇导出。期间可以点击“停止当前任务”；已经写入的文件不会删除。
 
-## 导出格式
+每次任务都会创建新的目录，避免覆盖旧结果：
 
-每个 Markdown 文件开头包含：
-
-```markdown
----
-source: "https://mubu.com/..."
-exported_at: "2026-08-20T12:34:56+08:00"
----
+```text
+选择的导出目录/
+└─ mubu_export_YYYYMMDD_HHMMSS/
+   ├─ Unity入门/
+   │  ├─ Unity界面基础/
+   │  │  ├─ Scene场景.md
+   │  │  └─ Hierarchy.md
+   │  └─ Unity工作原理/
+   │     └─ 脚本基本规则.md
+   ├─ 音乐/
+   │  └─ 乐理.md
+   ├─ manifest.json
+   └─ export_report.json
 ```
 
-主题内容会尽量使用 `-` 和缩进保留层级。Windows 不允许的文件名字符会替换为 `_`；同一目录下的同名笔记会自动生成带序号的文件名。
+同名笔记不会覆盖；同一父目录下具有不同幕布 identity 的同名文件夹会使用可读的 `(2)` 后缀，避免错误合并。
+
+## Manifest schema
+
+`manifest.json` 使用 UTF-8，当前版本为 `2`。它只保存目录定位信息，不保存正文：
+
+```json
+{
+  "version": 2,
+  "folder_count": 2,
+  "document_count": 1,
+  "unknown_count": 0,
+  "documents": [
+    {
+      "id": "稳定的 SHA-256 ID",
+      "title": "Scene场景",
+      "folder_parts": ["Unity入门", "Unity界面基础"],
+      "folder_path": {
+        "parts": ["Unity入门", "Unity界面基础"],
+        "locators": ["完整文件夹 EntryLocator 数组"]
+      },
+      "href": "https://mubu.com/doc/...",
+      "locator": "笔记 EntryLocator",
+      "status": "pending"
+    }
+  ]
+}
+```
+
+实际 JSON 中 `locator` 和 `folder_path.locators` 是对象，包含名称、类型、href、data id、出现序号和行号等定位字段。不会写入 Cookie、Token、localStorage、sessionStorage、密码或正文。
+
+## export_report schema
+
+```json
+{
+  "started_at": "...",
+  "finished_at": "...",
+  "scan": {"folders": 2, "documents": 1, "unknown": 0},
+  "export": {"processed": 1, "success": 1, "failure": 0, "retried": 0},
+  "failures": []
+}
+```
+
+失败项只包含文档 id、标题、文件夹层级、错误类型和尝试次数，不包含正文。验证码/访问限制不会重试；临时导航、DOM 或正文读取错误最多自动重试一次。
 
 ## 项目结构
 
 ```text
 mubudownload/
-├─ mubu_exporter.py       # Tkinter 界面、Playwright 控制、DOM 读取、批量遍历、Markdown 导出
-├─ start.bat               # Windows 一键启动
-├─ requirements.txt        # Python 依赖
-├─ README.md               # 项目说明、当前进度和限制
+├─ mubu_exporter.py                 # 兼容启动入口和当前实现
+├─ mubunoteexport/
+│  ├─ app.py                         # 桌面启动入口
+│  ├─ models.py                      # Manifest/路径/报告模型入口
+│  ├─ browser/
+│  │  ├─ controller.py
+│  │  ├─ document_list_adapter.py
+│  │  ├─ folder_navigator.py
+│  │  ├─ library_scanner.py
+│  │  └─ note_reader.py
+│  ├─ export/
+│  │  ├─ filesystem.py
+│  │  ├─ markdown.py
+│  │  └─ runner.py
+│  └─ ui/main_window.py
 ├─ tests/
-│  ├─ test_mubu_exporter.py  # 文件名、Markdown、时间戳目录等纯函数测试
-│  ├─ test_dom_reader.py     # 本地 DOM 读取测试
-│  ├─ test_page_selection.py # /home、/app、标签页选择测试
-│  └─ test_batch_flow.py     # 单篇接缝、目录层级和 SPA 循环回归测试
-├─ logs/                    # 运行日志，已在 .gitignore 中排除
-└─ exports/                 # 本地导出结果，已在 .gitignore 中排除
+├─ start.bat
+├─ requirements.txt
+└─ MUBUNOTEEXPORT_BATCH_V2_PLAN.md
 ```
 
-## 测试与验证
+`mubunoteexport/` 提供按职责导入的稳定入口；根目录 `mubu_exporter.py` 保留为现有启动和兼容入口，生产批量流程只有 `LibraryScanner + ExportRunner` 一套。旧 `DiscoveryEngine._discover_folder` 和 `BatchTraversal` 仅保留给历史兼容测试，不再由 `BrowserController._run_batch` 调用。
 
-在项目目录运行：
+## 安全边界
+
+- 只读取用户手动登录后页面中的可见 DOM、链接、标题、主题文本和图片 URL。
+- 不读取、导出或显示密码、Cookie、Token、localStorage、sessionStorage。
+- 不创建 API Token，不调用幕布未公开 API，不上传笔记内容。
+- 不修改、移动或删除幕布内容，也不删除已有本地导出目录。
+- 遇到验证码、访问限制或无法识别的入口不绕过；记录错误并继续其他条目。
+- 日志位置为 `logs/mubu_exporter.log`，只写状态、入口名称、错误类型和本地路径，不写正文。
+
+## 测试
+
+在项目目录执行：
 
 ```powershell
 python -m unittest discover -s tests -v
-python -m py_compile mubu_exporter.py tests\test_batch_flow.py
+python -m py_compile mubu_exporter.py
+python -m compileall mubunoteexport tests
 ```
 
-当前本地测试结果：
+测试使用本地模拟 DOM，不会读取真实账号；真正批量导出仍需用户在界面中点击确认。真实幕布页面的 DOM 选择器、虚拟列表渲染节奏和登录限制可能变化，首次使用建议先做单篇测试，并检查生成的 `manifest.json` 与 `export_report.json`。
 
-- 13 项单元测试全部通过。
-- 覆盖单篇导出接缝、带链接的文件夹层级、无链接 SPA 行、`/home` 到 `/app` 标签页选择、Windows 文件名处理、重复文件名和 Markdown 层级。
-- 新增的回归场景模拟了幕布在同一个 `/app` URL 中重复显示最后子文件夹的情况，验证不会无限嵌套，并且会继续处理后面的顶层文件夹。
-- 测试不需要登录幕布账号，不会读取真实账号内容。
+## 明确不包含
 
-## 日志与排错
-
-日志文件：
-
-```text
-logs/mubu_exporter.log
-```
-
-如果某篇笔记无法打开、遇到验证码、访问限制、正文结构变化或页面导航失败，界面会显示失败数量，日志会记录入口名称和错误类型。请优先确认：
-
-- 浏览器中是否已经完成手动登录。
-- 当前是否存在登录后的 `/app` 标签页。
-- 是否能在幕布中手动打开目标笔记。
-- 幕布页面是否正在显示验证码或访问限制。
-- 是否应当使用最新时间戳导出目录，而不是之前已经产生的旧目录。
-
-## 代码说明
-
-批量导出入口位于 `BrowserController._run_batch`。当前批量流程先打开“我的文档”，然后由 `BatchTraversal` 使用待处理目录队列：
-
-1. 保存当前目录的入口快照。
-2. 把子文件夹加入队列，把笔记交给单篇读取和写文件逻辑。
-3. 处理下一个目录前重新打开根路径，并按保存的入口链逐级定位。
-4. 使用 URL、目录链和入口身份去重；发现重复链或超过最大层级时记录错误并跳过。
-
-这种方式可以避免在同一个 SPA URL 下，把上一次点击后的子目录 DOM 当成父目录继续递归。但幕布是动态网页，实际 DOM 结构变化仍可能需要后续适配。
-
+Obsidian Vault 同步、增量同步、云端服务、数据库、自动登录、API Token 管理、图片下载、复杂富文本转换，以及任何自动修改/删除幕布内容的功能均不在本 MVP 范围内。
