@@ -1,42 +1,48 @@
-"""幕布导出器的职责化公共入口。
+"""幕布导出器的职责化公共入口。"""
 
-兼容入口仍然是项目根目录的 ``mubu_exporter.py``；这些模块提供稳定的
-按职责导入路径，不创建第二套批量流程。
-"""
-
-from mubu_exporter import (
-    BrowserController,
-    DocumentListAdapter,
-    EntryLocator,
+from .common import (
     EntryNotFoundError,
-    ExportFailure,
-    ExportManifest,
-    ExportReport,
-    ExportRunner,
-    FolderNavigator,
-    FolderPath,
-    FolderSnapshot,
-    LibraryScanner,
     ListContainerNotFoundError,
     LoginRequiredError,
     ManifestValidationError,
-    ManifestDocument,
     MubuExporterError,
-    MubuDomReader,
     NavigationStateUnchangedError,
-    Note,
     NoteExtractionError,
-    OutlineNode,
     PageBlockedError,
-    ScannedEntry,
     StopRequested,
-    main,
+)
+from .models import (
+    EntryLocator,
+    ExportFailure,
+    ExportManifest,
+    ExportReport,
+    FolderPath,
+    FolderSnapshot,
+    ManifestDocument,
+    Note,
+    OutlineNode,
+    ScannedEntry,
     read_manifest,
-    render_note_markdown,
     validate_manifest,
     write_export_report,
     write_manifest,
 )
+from .browser.controller import BrowserController
+from .browser.document_list_adapter import DocumentListAdapter
+from .browser.folder_navigator import FolderNavigator
+from .browser.library_scanner import LibraryScanner
+from .browser.note_reader import MubuDomReader
+from .export.markdown import MarkdownExporter, render_note_markdown
+from .export.runner import ExportRunner
+
+
+def __getattr__(name: str):
+    if name == "main":
+        from mubunoteexport.app import main
+
+        return main
+    raise AttributeError(name)
+
 
 __all__ = [
     "BrowserController",
@@ -65,6 +71,7 @@ __all__ = [
     "ScannedEntry",
     "StopRequested",
     "main",
+    "MarkdownExporter",
     "read_manifest",
     "render_note_markdown",
     "validate_manifest",

@@ -10,7 +10,7 @@
 
 ## 当前状态（2026-08-21）
 
-已完成 Step 1～Step 12 的本地实现和回归测试：
+已按 Step 1～Step 12 完成 V2 本地实现和回归测试：
 
 - `DocumentListAdapter`：选择真实文档列表容器，逐屏滚动虚拟列表，不把侧栏一起滚动。
 - `FolderNavigator`：使用完整点击路径、`EntryLocator` 和 `FolderSnapshot`；点击后验证面包屑/标题或列表 fingerprint 变化。
@@ -20,7 +20,7 @@
 - 长笔记虚拟化节点逐屏读取，图片只保留 URL，不下载图片。
 - Tkinter、手动登录、单篇导出、日志、停止任务和 Windows 安全文件写入继续保留。
 
-本地测试已覆盖普通多级目录、同 `/app` SPA、嵌套同名目录、500 条虚拟列表、非文档 item、href/无 href 笔记、点击无状态变化、长笔记虚拟化、验证码正文关键词误报、重试和停止任务。当前全量基线为 36 项测试通过。测试不会登录真实账号，也不会自动批量读取账号内容。
+本地测试已覆盖普通多级目录、同 `/app` SPA、嵌套同名目录、500 条虚拟列表、非文档 item、href/无 href 笔记、点击无状态变化、长笔记虚拟化、验证码正文关键词误报、重试、停止任务和 URL 查询参数隐私边界。当前全量基线为 41 项测试通过。测试不会登录真实账号，也不会自动批量读取账号内容。
 
 ## 安装与启动
 
@@ -115,12 +115,15 @@ python mubu_exporter.py
 
 ```text
 mubudownload/
-├─ mubu_exporter.py                 # 兼容启动入口和当前实现
+├─ mubu_exporter.py                 # 根启动兼容入口和旧测试接缝
 ├─ mubunoteexport/
 │  ├─ app.py                         # 桌面启动入口
+│  ├─ common.py                      # 共享安全工具和错误类型
 │  ├─ models.py                      # Manifest/路径/报告模型入口
+│  ├─ errors.py                       # 错误类型兼容入口
 │  ├─ browser/
 │  │  ├─ controller.py
+│  │  ├─ runtime.py                   # Playwright 可选导入
 │  │  ├─ document_list_adapter.py
 │  │  ├─ folder_navigator.py
 │  │  ├─ library_scanner.py
@@ -136,7 +139,7 @@ mubudownload/
 └─ MUBUNOTEEXPORT_BATCH_V2_PLAN.md
 ```
 
-`mubunoteexport/` 提供按职责导入的稳定入口；根目录 `mubu_exporter.py` 保留为现有启动和兼容入口，生产批量流程只有 `LibraryScanner + ExportRunner` 一套。旧 `DiscoveryEngine._discover_folder` 和 `BatchTraversal` 仅保留给历史兼容测试，不再由 `BrowserController._run_batch` 调用。
+`mubunoteexport/` 提供按职责导入的稳定入口；根目录 `mubu_exporter.py` 只保留启动兼容入口、旧测试接缝和历史类型。生产批量流程只有 `BrowserController → LibraryScanner → ExportRunner` 一套。旧 `MubuListReader`、`DiscoveryEngine` 和 `BatchTraversal` 仅保留给历史兼容测试，不再由 `BrowserController._run_batch` 调用，也不参与真实批量导出。
 
 ## 安全边界
 
@@ -157,7 +160,17 @@ python -m py_compile mubu_exporter.py
 python -m compileall mubunoteexport tests
 ```
 
-测试使用本地模拟 DOM，不会读取真实账号；真正批量导出仍需用户在界面中点击确认。真实幕布页面的 DOM 选择器、虚拟列表渲染节奏和登录限制可能变化，首次使用建议先做单篇测试，并检查生成的 `manifest.json` 与 `export_report.json`。
+当前基线结果：`41 tests OK`、主入口 `py_compile` 通过、职责化包和测试目录 `compileall` 通过。测试使用本地模拟 DOM，不会读取真实账号；真正批量导出仍需用户在界面中点击确认。真实幕布页面的 DOM 选择器、虚拟列表渲染节奏和登录限制可能变化，首次使用建议先做单篇测试，并检查生成的 `manifest.json` 与 `export_report.json`。
+
+## 真实幕布人工验收清单
+
+本地回归不会登录或批量读取真实账号，首次使用请由用户手动确认：
+
+- 先用一个小文件夹核对“人工可见笔记数 = manifest.document_count”。
+- 再核对“manifest.document_count = processed = success + failure”。
+- 抽查 2～3 层目录、很多笔记、长笔记、同名目录/笔记的本地路径。
+- 人工点击停止后，确认已有 Markdown、`manifest.json` 和 `export_report.json` 都保留。
+- 若页面出现验证码、访问限制或选择器变化，确认错误已记录且没有绕过验证。
 
 ## 明确不包含
 

@@ -1,5 +1,5 @@
-"""Tkinter 界面入口。"""
+"""Tkinter 用户界面。"""
 
-from mubu_exporter import ExporterApp
+from .main_window import ExporterApp
 
 __all__ = ["ExporterApp"]

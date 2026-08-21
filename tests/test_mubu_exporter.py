@@ -23,6 +23,7 @@ from mubu_exporter import (
     render_note_markdown,
     safe_component,
     safe_source_url,
+    same_origin_url,
     snapshot_fingerprint,
     validate_manifest,
     write_manifest,
@@ -38,6 +39,15 @@ class ExporterTests(unittest.TestCase):
     def test_source_url_drops_query_and_fragment(self):
         self.assertEqual(
             safe_source_url("https://mubu.com/doc/example?view=edit#top"),
+            "https://mubu.com/doc/example",
+        )
+
+    def test_same_origin_locator_url_drops_query_and_fragment(self):
+        self.assertEqual(
+            same_origin_url(
+                "https://mubu.com/app",
+                "/doc/example?token=should-not-be-saved#top",
+            ),
             "https://mubu.com/doc/example",
         )
 
@@ -147,6 +157,19 @@ class ExporterTests(unittest.TestCase):
         )
         with self.assertRaises(ManifestValidationError):
             validate_manifest(duplicate)
+
+        mismatched_path = ManifestDocument(
+            id="mismatch",
+            title="Scene",
+            folder_parts=("另一个目录",),
+            folder_path=folder_path,
+            locator=document_locator,
+            href=document_locator.href,
+        )
+        with self.assertRaises(ManifestValidationError):
+            validate_manifest(
+                ExportManifest([mismatched_path], 1, 1, 0)
+            )
 
     def test_manifest_round_trip_keeps_nested_locator_chain_and_chinese(self):
         first_folder = EntryLocator(

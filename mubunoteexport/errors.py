@@ -1,6 +1,6 @@
 """公共错误类型。"""
 
-from mubu_exporter import (
+from .common import (
     EntryNotFoundError,
     ListContainerNotFoundError,
     LoginRequiredError,
