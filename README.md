@@ -8,7 +8,7 @@
 扫描全部目录 → 生成 manifest.json → 按 Manifest 导出 → 失败重试一次 → export_report.json
 ```
 
-## 当前状态（2026-08-21）
+## 当前状态（2026-08-22）
 
 已按 Step 1～Step 12 完成 V2 本地实现和回归测试：
 
@@ -139,7 +139,7 @@ mubudownload/
 └─ MUBUNOTEEXPORT_BATCH_V2_PLAN.md
 ```
 
-`mubunoteexport/` 提供按职责导入的稳定入口；根目录 `mubu_exporter.py` 只保留启动兼容入口、旧测试接缝和历史类型。生产批量流程只有 `BrowserController → LibraryScanner → ExportRunner` 一套。旧 `MubuListReader`、`DiscoveryEngine` 和 `BatchTraversal` 仅保留给历史兼容测试，不再由 `BrowserController._run_batch` 调用，也不参与真实批量导出。
+`mubunoteexport/` 提供按职责导入的稳定入口；根目录 `mubu_exporter.py` 只保留启动兼容入口、旧测试接缝和历史类型。生产批量流程只有 `BrowserController → LibraryScanner → ExportRunner` 一套。旧 `MubuListReader` 仅保留给历史单列表测试；旧 `DiscoveryEngine` 遍历实现已删除，`BatchTraversal` 现在只是把旧返回值适配到 V2 Manifest 流程，不再维护第二套目录遍历。
 
 ## 安全边界
 

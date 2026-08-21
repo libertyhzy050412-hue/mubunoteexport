@@ -74,10 +74,11 @@ class DocumentListAdapter:
               rect.width > 0 && rect.height > 0;
           };
           const semantic = (el) => {
+            const tag = (el.tagName || '').toLowerCase();
             const role = (el.getAttribute('role') || '').toLowerCase();
             const testid = (el.getAttribute('data-testid') || '').toLowerCase();
             const cls = String(el.className || '').toLowerCase();
-            return role === 'main' || role === 'list' || role === 'tree' ||
+            return tag === 'main' || role === 'main' || role === 'list' || role === 'tree' ||
               /main|list|tree|document|library|folder|content/.test(testid + ' ' + cls);
           };
           const scrollable = (el) => {
